@@ -1973,8 +1973,9 @@ protected:
 
   void TearDown() override {
     std::ofstream {test_dir / "host-detached-release"} << "release";
-    proc::test_support::set_refresh_published_hook({});
+    rtsp_stream::test_support::set_owner_hook({});
     owner.reset();
+    proc::test_support::set_refresh_published_hook({});
     proc::test_support::set_host_child_spawn_hook({});
     if (detached_child) {
       std::error_code error;
@@ -2106,6 +2107,106 @@ protected:
   decltype(config::video.dd) previous_display;
   std::string previous_state_file;
 };
+
+TEST_F(HostLaunchProcessTest, CatalogReceiptFinishesBeforeHostAdmissionAndSurvivesOwnerShutdown) {
+  using namespace std::chrono_literals;
+  const auto catalog = configure_child(true);
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  EXPECT_FALSE(rtsp_stream::test_support::pending_owner_work());
+  ASSERT_EQ(launch(uuid), result_e::launched);
+
+  EXPECT_THROW(rtsp_stream::catalog_operation([]() {
+                 throw std::runtime_error {"catalog operation failed"};
+               }),
+               std::runtime_error);
+  EXPECT_FALSE(proc::proc.published_snapshot()->operation_in_progress);
+  EXPECT_FALSE(rtsp_stream::test_support::pending_owner_work());
+
+  const auto publication = std::make_shared<std::promise<void>>();
+  const auto shutdown = std::make_shared<std::promise<void>>();
+  std::promise<void> release;
+  const auto gate = release.get_future().share();
+  proc::test_support::set_refresh_published_hook([publication, gate]() {
+    publication->set_value();
+    gate.wait();
+  });
+  rtsp_stream::test_support::set_owner_hook([shutdown](std::string_view event) {
+    if (event == "stop_begin") {
+      shutdown->set_value();
+    }
+  });
+  auto reading = std::async(std::launch::async, [&]() {
+    return proc::read_catalog(file.string());
+  });
+  std::future<void> stopping;
+  auto unblock = util::fail_guard([&]() {
+    release.set_value();
+  });
+  ASSERT_EQ(publication->get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(reading.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(launch(uuid), result_e::busy);
+  stopping = std::async(std::launch::async, []() {
+    rtsp_stream::test_support::stop_owner();
+  });
+  ASSERT_EQ(shutdown->get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(stopping.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(reading.wait_for(0ms), std::future_status::timeout);
+  release.set_value();
+  unblock.disable();
+  ASSERT_EQ(reading.wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(reading.get().status, 200);
+  ASSERT_EQ(stopping.wait_for(2s), std::future_status::ready);
+  stopping.get();
+  EXPECT_FALSE(proc::proc.published_snapshot()->operation_in_progress);
+  EXPECT_THROW(rtsp_stream::catalog_operation([]() {
+               }),
+               std::runtime_error);
+  owner.reset();
+  proc::test_support::set_refresh_published_hook({});
+  EXPECT_EQ(proc::read_catalog(file.string()).status, 200);
+}
+
+TEST_F(HostLaunchProcessTest, StandaloneCatalogReceiptDrainsWhenTimerCannotBeRegistered) {
+  using namespace std::chrono_literals;
+  const auto entered = std::make_shared<std::promise<void>>();
+  const auto injected = std::make_shared<std::promise<void>>();
+  const auto injected_once = std::make_shared<std::atomic_bool>(false);
+  std::promise<void> release;
+  const auto gate = release.get_future().share();
+  rtsp_stream::test_support::set_owner_hook([injected, injected_once](std::string_view event) {
+    if (event == "standalone_catalog_timer_before_registration") {
+      if (!injected_once->exchange(true)) {
+        injected->set_value();
+      }
+      throw std::runtime_error {"Catalog timer registration blocked by fixture"};
+    }
+  });
+  auto reading = std::async(std::launch::async, [entered, gate]() {
+    rtsp_stream::catalog_operation([entered, gate]() {
+      entered->set_value();
+      gate.wait();
+    });
+  });
+  bool released = false;
+  auto recover_failed_fixture = util::fail_guard([&]() {
+    if (!released) {
+      release.set_value();
+    }
+    rtsp_stream::test_support::set_owner_hook({});
+    rtsp_stream::test_support::stop_owner();
+  });
+  ASSERT_EQ(entered->get_future().wait_for(2s), std::future_status::ready);
+  ASSERT_EQ(injected->get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(reading.wait_for(0ms), std::future_status::timeout);
+  release.set_value();
+  released = true;
+  ASSERT_EQ(reading.wait_for(2s), std::future_status::ready);
+  EXPECT_NO_THROW(reading.get());
+  EXPECT_FALSE(proc::proc.published_snapshot()->operation_in_progress);
+  EXPECT_FALSE(rtsp_stream::test_support::pending_owner_work());
+  rtsp_stream::test_support::set_owner_hook({});
+  recover_failed_fixture.disable();
+}
 
 TEST_F(HostLaunchProcessTest, LaunchesRealChildWithoutPairingsAndPreservesExactApplication) {
   const auto catalog = configure_child();
@@ -2626,15 +2727,17 @@ TEST_F(HostLaunchProcessTest, ShutdownDrainsUnpublishedStartAndOfflineLaunchCann
   using namespace std::chrono_literals;
   const auto catalog = configure_child(true);
   const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
-  std::promise<void> before_publication, release, shutdown_started;
+  const auto before_publication = std::make_shared<std::promise<void>>();
+  const auto shutdown_started = std::make_shared<std::promise<void>>();
+  std::promise<void> release;
   const auto gate = release.get_future().share();
-  proc::test_support::set_refresh_published_hook([&]() {
-    before_publication.set_value();
+  proc::test_support::set_refresh_published_hook([before_publication, gate]() {
+    before_publication->set_value();
     gate.wait();
   });
-  rtsp_stream::test_support::set_owner_hook([&](std::string_view event) {
+  rtsp_stream::test_support::set_owner_hook([shutdown_started](std::string_view event) {
     if (event == "stop_begin") {
-      shutdown_started.set_value();
+      shutdown_started->set_value();
     }
   });
   auto starting = std::async(std::launch::async, [&]() {
@@ -2644,11 +2747,11 @@ TEST_F(HostLaunchProcessTest, ShutdownDrainsUnpublishedStartAndOfflineLaunchCann
   auto unblock = util::fail_guard([&]() {
     release.set_value();
   });
-  ASSERT_EQ(before_publication.get_future().wait_for(2s), std::future_status::ready);
+  ASSERT_EQ(before_publication->get_future().wait_for(2s), std::future_status::ready);
   stopping = std::async(std::launch::async, []() {
     rtsp_stream::test_support::stop_owner();
   });
-  ASSERT_EQ(shutdown_started.get_future().wait_for(2s), std::future_status::ready);
+  ASSERT_EQ(shutdown_started->get_future().wait_for(2s), std::future_status::ready);
   EXPECT_EQ(stopping.wait_for(0ms), std::future_status::timeout);
   release.set_value();
   unblock.disable();
