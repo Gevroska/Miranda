@@ -2033,6 +2033,9 @@ namespace nvhttp {
         grant = identity->permissions;
       }
     }
+#ifndef _WIN32
+    grant &= ~(permissions::clipboard_read | permissions::clipboard_write);
+#endif
     tree.put("root.Permission", grant);
     std::pair<int, std::string> current_application {0, ""};
     if (permissions::allows(grant, permissions::view)) {

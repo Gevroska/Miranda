@@ -972,6 +972,27 @@ namespace {
     EXPECT_TRUE(metadata.contains("<Permission>0</Permission>"));
   }
 
+  TEST_F(HttpsClientIdentityTest, ServerinfoAdvertisesClipboardGrantsOnlyOnWindows) {
+    constexpr auto configured = permissions::view | permissions::clipboard_read | permissions::clipboard_write;
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, configured));
+    start_server(true, true);
+    const auto client = connect_client(&credentials_a);
+    send(*client, "GET /serverinfo?uniqueid=FORGED HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto metadata = read_response(*client);
+#ifdef _WIN32
+    constexpr auto advertised = configured;
+#else
+    constexpr auto advertised = permissions::view;
+#endif
+    EXPECT_TRUE(metadata.contains("<Permission>" + std::to_string(advertised) + "</Permission>"));
+    const auto clients = nvhttp::get_all_clients();
+    const auto stored = std::ranges::find_if(clients, [&](const auto &device) {
+      return device["uuid"] == uuid_a;
+    });
+    ASSERT_NE(stored, clients.end());
+    EXPECT_EQ((*stored)["permissions"], configured);
+  }
+
   TEST_F(HttpsClientIdentityTest, ZeroGrantProductionRoutesDenyActionsAndHideRestrictedMetadata) {
     isolate_catalog();
     start_server(true, true);
