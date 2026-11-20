@@ -411,10 +411,10 @@ protected:
   }
 
   void TearDown() override {
-    if (fs::exists(test_dir)) {
-      fs::remove_all(test_dir);
-    }
+    std::error_code error;
+    fs::remove_all(test_dir, error);
     BaseTest::TearDown();
+    EXPECT_FALSE(error) << "Could not remove the process test directory: " << error.message();
   }
 
   /**
@@ -2027,6 +2027,7 @@ protected:
     const auto launcher = "cmd.exe /D /C host-launch.cmd";
     const auto undo = "cmd.exe /D /C echo undo";
     const auto fails = "cmd.exe /D /C exit 7";
+    // Wait inside cmd.exe so a separate command cannot inherit the fixture's output file.
     std::ofstream {test_dir / "host-launch.cmd"}
       << "@echo off\n"
          "echo name=[%SUNSHINE_CLIENT_NAME%]\n"
@@ -2034,9 +2035,8 @@ protected:
          "echo flags=[%SUNSHINE_CLIENT_HDR%,%SUNSHINE_CLIENT_GCMAP%,%SUNSHINE_CLIENT_HOST_AUDIO%,%SUNSHINE_CLIENT_ENABLE_SOPS%]\n"
          "echo audio=[%SUNSHINE_CLIENT_AUDIO_CONFIGURATION%,%SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS%]\n"
          ":wait\n"
-         "if exist host-launch-release exit /b 0\n"
-         "ping -n 2 127.0.0.1 >nul\n"
-         "goto wait\n";
+         "if not exist host-launch-release goto wait\n"
+         "exit /b 0\n";
 #else
     const auto launcher = "/bin/sh host-launch.sh";
     const auto undo = "/bin/echo undo";
@@ -2055,9 +2055,8 @@ protected:
       std::ofstream {test_dir / "host-detached.cmd"}
         << "@echo off\n"
            ":wait\n"
-           "if exist host-detached-release exit /b 0\n"
-           "ping -n 2 127.0.0.1 >nul\n"
-           "goto wait\n";
+           "if not exist host-detached-release goto wait\n"
+           "exit /b 0\n";
 #else
       app["detached"] = {"/bin/sh host-detached.sh"};
       std::ofstream {test_dir / "host-detached.sh"} << "while [ ! -e host-detached-release ]; do sleep 0.01; done\n";
@@ -2438,13 +2437,13 @@ void HostLaunchProcessTest::expect_cancelled_real_prep(bool shutdown) {
 #ifdef _WIN32
   const std::string echo = "cmd.exe /D /C echo ";
   const auto blocked_command = "cmd.exe /D /C host-prep-blocked.cmd";
+  // Cancellation targets this shell. The gate leaves no descendant holding the log.
   std::ofstream {test_dir / "host-prep-blocked.cmd"}
     << "@echo off\n"
        "echo ready >host-prep-entered\n"
        ":wait\n"
-       "if exist host-prep-release exit /b 0\n"
-       "ping -n 2 127.0.0.1 >nul\n"
-       "goto wait\n";
+       "if not exist host-prep-release goto wait\n"
+       "exit /b 0\n";
 #else
   const std::string echo = "/bin/echo ";
   const auto blocked_command = "/bin/sh host-prep-blocked.sh";
