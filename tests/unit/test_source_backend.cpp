@@ -37,20 +37,21 @@ namespace {
     bool fail_query = false;
     bool empty = false;
     bool unavailable = false;
+    bool inactive = false;
     bool wrong_selector = false;
     std::optional<HdrState> hdr;
 
-    std::optional<PathAndModeData> queryDisplayConfig(QueryType) const override {
+    std::optional<PathAndModeData> queryDisplayConfig(QueryType query) const override {
       ++reads;
       if (fail_query) {
         return std::nullopt;
       }
       PathAndModeData result;
-      if (empty) {
+      if (empty || (inactive && query == QueryType::Active)) {
         return result;
       }
       DISPLAYCONFIG_PATH_INFO path {};
-      path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+      path.flags = inactive ? 0 : DISPLAYCONFIG_PATH_ACTIVE;
       path.sourceInfo.adapterId = {4, 5};
       path.sourceInfo.id = 6;
       path.sourceInfo.sourceModeInfoIdx = 0;
@@ -378,6 +379,17 @@ namespace {
     api->fail_query = false;
     api->empty = true;
     EXPECT_EQ(test_physical_source_available(*api), false);
+    EXPECT_EQ(manager->applies, 0U);
+    EXPECT_EQ(manager->reverts, 0U);
+  }
+
+  TEST_F(SourceBackendTest, HostDesktopRequiresAnActivePathWithoutPreparingAnAvailableTarget) {
+    EXPECT_EQ(test_active_desktop_available(*api), true);
+    api->inactive = true;
+    EXPECT_EQ(test_physical_source_available(*api), true);
+    EXPECT_EQ(test_active_desktop_available(*api), false);
+    api->fail_query = true;
+    EXPECT_FALSE(test_active_desktop_available(*api).has_value());
     EXPECT_EQ(manager->applies, 0U);
     EXPECT_EQ(manager->reverts, 0U);
   }

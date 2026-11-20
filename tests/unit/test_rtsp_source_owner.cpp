@@ -10,6 +10,7 @@
 // standard includes
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -405,6 +406,89 @@ namespace {
     std::unique_ptr<platf::deinit_t> owner;
     std::vector<std::shared_ptr<launch_session_t>> tokens;
   };
+
+  TEST_F(RtspSourceOwnerTest, PendingHostLaunchExcludesBothClientPreparationPathsAndRawReservation) {
+    std::promise<void> entered, release;
+    const auto gate = release.get_future().share();
+    proc::test_support::set_execute_entry_hook([&]() {
+      entered.set_value();
+      gate.wait();
+    });
+    const auto absent_catalog = (std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "absent-host-launch-catalog.json").string();
+    std::promise<host_launch_result_e> answer;
+    auto starting = answer.get_future();
+    std::atomic_uint completions {0};
+    launch_host_app_async(absent_catalog, app_uuid, [&](host_launch_result_e result) {
+      if (++completions == 1) {
+        answer.set_value(result);
+      }
+    });
+    auto unblock = util::fail_guard([&]() {
+      release.set_value();
+      starting.wait();
+      proc::test_support::set_execute_entry_hook({});
+    });
+    ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(prepare(token()), 503);
+    EXPECT_EQ(prepare_launch(token(), []() {
+                ADD_FAILURE() << "A legacy client prepared while a host launch was pending";
+                return 200;
+              }),
+              503);
+    EXPECT_FALSE(launch_session_raise(token()));
+    EXPECT_FALSE(test_support::pending_launch());
+    EXPECT_EQ(backend->begins, 0);
+    release.set_value();
+    unblock.disable();
+    EXPECT_EQ(starting.get(), host_launch_result_e::failed);
+    EXPECT_EQ(completions, 1U);
+    proc::test_support::set_execute_entry_hook({});
+    EXPECT_EQ(prepare(token()), 200);
+  }
+
+  TEST_F(RtspSourceOwnerTest, AClientReservationAndRetainedSourcePrecludeDifferentHostApp) {
+    app_live = true;
+    const auto first = token();
+    const std::string other = "88888888-8888-4888-8888-888888888888";
+    ASSERT_EQ(prepare(first, request(true)), 200);
+    ASSERT_EQ(test_support::pending_launch(), first);
+    EXPECT_EQ(launch_host_app("unused-catalog.json", other), host_launch_result_e::conflict);
+    EXPECT_EQ(test_support::pending_launch(), first);
+    start_media(first);
+    test_support::release_media(first);
+    ASSERT_TRUE(until([]() {
+      return source_snapshot().retained;
+    }));
+    const auto retained = source_snapshot().source;
+    EXPECT_EQ(launch_host_app("unused-catalog.json", other), host_launch_result_e::conflict);
+    EXPECT_EQ(source_snapshot().source, retained);
+    EXPECT_EQ(backend->begins, 1);
+    EXPECT_EQ(backend->restores, 0);
+  }
+
+  TEST_F(RtspSourceOwnerTest, ManagedViewerOfCatalogPlaceholderAcceptsTheSameHostAppWithoutChanges) {
+    const auto catalog = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "source_owner_host_placeholder.json";
+    auto cleanup = util::fail_guard([&]() {
+      std::error_code error;
+      std::filesystem::remove(catalog, error);
+    });
+    std::ofstream {catalog} << R"({"env":{},"apps":[{"id":7,"name":"Configured Desktop","uuid":")" << app_uuid << R"("}]})";
+    app_placeholder = true;
+    const auto viewer = token();
+    ASSERT_EQ(prepare(viewer), 200);
+    start_media(viewer);
+    const auto original = source_snapshot();
+    ASSERT_EQ(original.appid, 7);
+    ASSERT_EQ(original.application_instance, 0U);
+    ASSERT_TRUE(original.source);
+    ASSERT_EQ(original.media_pins, 1U);
+    EXPECT_EQ(launch_host_app(catalog.string(), app_uuid), host_launch_result_e::already_running);
+    const auto after = source_snapshot();
+    EXPECT_EQ(after.source, original.source);
+    EXPECT_EQ(after.media_pins, 1U);
+    EXPECT_EQ(backend->begins, 1);
+    EXPECT_EQ(backend->restores, 0);
+  }
 
   TEST_F(RtspSourceOwnerTest, TwoFirstAdmissionsSerializeBeforeBlockingBackendWork) {
     std::promise<void> release;

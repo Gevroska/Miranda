@@ -3,6 +3,7 @@
  * @brief Test src/process.* functions.
  */
 // test includes
+#include "../certificate_test_utils.h"
 #include "../tests_common.h"
 
 // standard includes
@@ -26,9 +27,19 @@
 #include <src/display_device.h>
 #include <src/httpcommon.h>
 #include <src/logging.h>
+#include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/stream.h>
 #include <src/utility.h>
+
+#ifdef _WIN32
+  #include <Windows.h>
+#else
+  #include <fcntl.h>
+  #include <poll.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -1936,6 +1947,739 @@ TEST_F(AppCatalogTransactionTest, RealExitedChildCleanupSerializesWithProcessLan
   EXPECT_EQ(stopped.wait_for(std::chrono::seconds {2}), std::future_status::ready);
   stopped.get();
 }
+
+/** @brief Exercise the host API with the real owner, private catalog and real local child commands. */
+class HostLaunchProcessTest: public AppCatalogTransactionTest {
+protected:
+  using result_e = rtsp_stream::host_launch_result_e;
+  using child_e = proc::test_support::host_child_e;
+
+  void SetUp() override {
+    AppCatalogTransactionTest::SetUp();
+    local_commands.emplace();
+    previous_display = config::video.dd;
+    config::video.dd.configuration_option = config::video_t::dd_t::config_option_e::disabled;
+    config::video.dd.force_virtual = false;
+    previous_state_file = std::exchange(config::nvhttp.file_state, (test_dir / "host-launch-pairings.json").string());
+    nvhttp::test_support::reset_client_state();
+#ifdef _WIN32
+    proc::test_support::set_host_desktop_available(true);
+#endif
+    proc::test_support::set_legacy_restore_hook([this]() {
+      ++restores;
+    });
+    owner = rtsp_stream::test_support::start_owner();
+  }
+
+  void TearDown() override {
+    std::ofstream {test_dir / "host-detached-release"} << "release";
+    proc::test_support::set_refresh_published_hook({});
+    owner.reset();
+    proc::test_support::set_host_child_spawn_hook({});
+    if (detached_child) {
+      std::error_code error;
+      if (detached_child->running(error)) {
+#ifdef _WIN32
+        if (TerminateProcess(detached_child->native_handle(), EXIT_FAILURE)) {
+          detached_child->wait(error);
+        }
+#else
+        detached_child->terminate(error);
+#endif
+      }
+      EXPECT_FALSE(error);
+      EXPECT_FALSE(detached_child->running(error));
+      EXPECT_FALSE(error);
+      detached_child.reset();
+    }
+#ifdef _WIN32
+    proc::test_support::set_host_desktop_available(std::nullopt);
+#endif
+    config::video.dd = previous_display;
+    config::nvhttp.file_state = previous_state_file;
+    nvhttp::test_support::reset_client_state();
+    AppCatalogTransactionTest::TearDown();
+  }
+
+  proc::catalog::json configure_child(bool placeholder = false, bool fail_prep = false, bool detached = false) {
+    auto catalog = proc::catalog::parse(R"json({
+      "env": {
+        "SUNSHINE_CLIENT_NAME": "old client",
+        "SUNSHINE_CLIENT_WIDTH": "3840",
+        "SUNSHINE_CLIENT_HEIGHT": "2160",
+        "SUNSHINE_CLIENT_FPS": "120",
+        "SUNSHINE_CLIENT_HDR": "true",
+        "SUNSHINE_CLIENT_GCMAP": "15",
+        "SUNSHINE_CLIENT_HOST_AUDIO": "true",
+        "SUNSHINE_CLIENT_ENABLE_SOPS": "true",
+        "SUNSHINE_CLIENT_AUDIO_CONFIGURATION": "7.1",
+        "SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS": "old surround settings"
+      },
+      "apps": [{"name":"Desktop","auto-detach":false,"wait-all":false,"exit-timeout":0},
+               {"name":"Desktop","auto-detach":false,"wait-all":false,"exit-timeout":0}]
+    })json");
+    auto &app = catalog["apps"][0];
+    app["working-dir"] = test_dir.string();
+    output = test_dir / "host-launch-output.txt";
+    app["output"] = output.string();
+#ifdef _WIN32
+    const auto launcher = "cmd.exe /D /C host-launch.cmd";
+    const auto undo = "cmd.exe /D /C echo undo";
+    const auto fails = "cmd.exe /D /C exit 7";
+    std::ofstream {test_dir / "host-launch.cmd"}
+      << "@echo off\n"
+         "echo name=[%SUNSHINE_CLIENT_NAME%]\n"
+         "echo mode=[%SUNSHINE_CLIENT_WIDTH%x%SUNSHINE_CLIENT_HEIGHT%@%SUNSHINE_CLIENT_FPS%]\n"
+         "echo flags=[%SUNSHINE_CLIENT_HDR%,%SUNSHINE_CLIENT_GCMAP%,%SUNSHINE_CLIENT_HOST_AUDIO%,%SUNSHINE_CLIENT_ENABLE_SOPS%]\n"
+         "echo audio=[%SUNSHINE_CLIENT_AUDIO_CONFIGURATION%,%SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS%]\n"
+         ":wait\n"
+         "if exist host-launch-release exit /b 0\n"
+         "ping -n 2 127.0.0.1 >nul\n"
+         "goto wait\n";
+#else
+    const auto launcher = "/bin/sh host-launch.sh";
+    const auto undo = "/bin/echo undo";
+    const auto fails = "/bin/sh host-prep-failure.sh";
+    std::ofstream {test_dir / "host-prep-failure.sh"} << "exit 7\n";
+    std::ofstream {test_dir / "host-launch.sh"}
+      << "printf 'name=[%s]\\n' \"$SUNSHINE_CLIENT_NAME\"\n"
+         "printf 'mode=[%sx%s@%s]\\n' \"$SUNSHINE_CLIENT_WIDTH\" \"$SUNSHINE_CLIENT_HEIGHT\" \"$SUNSHINE_CLIENT_FPS\"\n"
+         "printf 'flags=[%s,%s,%s,%s]\\n' \"$SUNSHINE_CLIENT_HDR\" \"$SUNSHINE_CLIENT_GCMAP\" \"$SUNSHINE_CLIENT_HOST_AUDIO\" \"$SUNSHINE_CLIENT_ENABLE_SOPS\"\n"
+         "printf 'audio=[%s,%s]\\n' \"$SUNSHINE_CLIENT_AUDIO_CONFIGURATION\" \"$SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS\"\n"
+         "while [ ! -e host-launch-release ]; do sleep 0.01; done\n";
+#endif
+    if (detached) {
+#ifdef _WIN32
+      app["detached"] = {"cmd.exe /D /C host-detached.cmd"};
+      std::ofstream {test_dir / "host-detached.cmd"}
+        << "@echo off\n"
+           ":wait\n"
+           "if exist host-detached-release exit /b 0\n"
+           "ping -n 2 127.0.0.1 >nul\n"
+           "goto wait\n";
+#else
+      app["detached"] = {"/bin/sh host-detached.sh"};
+      std::ofstream {test_dir / "host-detached.sh"} << "while [ ! -e host-detached-release ]; do sleep 0.01; done\n";
+#endif
+    }
+    app["cmd"] = placeholder ? "" : launcher;
+    app["prep-cmd"] = proc::catalog::json::array({{{"do", ""}, {"undo", undo}}});
+    if (fail_prep) {
+      app["prep-cmd"].push_back({{"do", fails}, {"undo", ""}});
+    }
+    std::ofstream {file} << catalog.dump();
+    return read();
+  }
+
+  result_e launch(std::string uuid) const {
+    return rtsp_stream::launch_host_app(file.string(), std::move(uuid));
+  }
+
+  std::string child_output() const {
+    std::ifstream stream {output};
+    return {std::istreambuf_iterator<char> {stream}, std::istreambuf_iterator<char> {}};
+  }
+
+  static bool until(const std::function<bool()> &complete) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    do {
+      if (complete()) {
+        return true;
+      }
+      std::this_thread::sleep_for(5ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+  }
+
+  static void observe_child(std::optional<boost::process::v1::child> &copy, boost::process::v1::pid_t pid) {
+    copy.emplace(pid);
+    copy->detach();
+  }
+
+  void expect_cancelled_real_prep(bool shutdown);
+
+  std::unique_ptr<platf::deinit_t> owner;
+  std::optional<boost::process::v1::child> detached_child;
+  std::atomic_int restores {0};
+  fs::path output;
+  decltype(config::video.dd) previous_display;
+  std::string previous_state_file;
+};
+
+TEST_F(HostLaunchProcessTest, LaunchesRealChildWithoutPairingsAndPreservesExactApplication) {
+  const auto catalog = configure_child();
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  const auto other_uuid = catalog["apps"][1]["uuid"].get<std::string>();
+  ASSERT_TRUE(nvhttp::get_all_clients().empty());
+  ASSERT_EQ(launch(uuid), result_e::launched);
+  ASSERT_TRUE(until([&]() {
+    return child_output().find("audio=[2.0,]") != std::string::npos;
+  }));
+  const auto child = child_output();
+  EXPECT_NE(child.find("name=[]"), std::string::npos);
+  EXPECT_NE(child.find("mode=[1920x1080@60]"), std::string::npos);
+  EXPECT_NE(child.find("flags=[false,0,false,false]"), std::string::npos);
+  const auto active = proc::proc.published_snapshot();
+  EXPECT_TRUE(active->lifetime.tracked);
+  EXPECT_EQ(active->lifetime.app_uuid, uuid);
+  EXPECT_NE(active->lifetime.instance, 0U);
+  EXPECT_EQ(launch(uuid), result_e::already_running);
+  EXPECT_EQ(launch(other_uuid), result_e::conflict);
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.instance, active->lifetime.instance);
+  EXPECT_EQ(child_output(), child);
+  EXPECT_TRUE(nvhttp::get_all_clients().empty());
+  EXPECT_FALSE(fs::exists(config::nvhttp.file_state));
+  EXPECT_FALSE(rtsp_stream::test_support::pending_launch());
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+  EXPECT_FALSE(rtsp_stream::source_snapshot().managed);
+  EXPECT_TRUE(rtsp_stream::stop_process_application());
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.appid, 0);
+  EXPECT_EQ(restores, 0);
+  EXPECT_NE(child_output().find("undo"), std::string::npos);
+}
+
+TEST_F(HostLaunchProcessTest, UsesLiveUuidAndLeavesUntouchedPlaceholderRunningOnDeletion) {
+  const auto catalog = configure_child(true);
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  const auto other_uuid = catalog["apps"][1]["uuid"].get<std::string>();
+  const auto order = proc::catalog::json::array({other_uuid, uuid});
+  ASSERT_EQ(reorder(catalog["revision"], order).status, 200);
+  EXPECT_EQ(launch(proc::catalog::desktop_uuid), result_e::invalid_selector);
+  EXPECT_EQ(launch("7"), result_e::invalid_selector);
+  EXPECT_EQ(launch("88888888-8888-4888-8888-888888888888"), result_e::not_found);
+  ASSERT_EQ(launch(uuid), result_e::launched);
+  ASSERT_TRUE(proc::proc.published_snapshot()->lifetime.placeholder);
+  ASSERT_EQ(proc::proc.published_snapshot()->lifetime.app_uuid, uuid);
+  const auto before = proc::proc.published_snapshot();
+  const auto reordered = read();
+  ASSERT_EQ(proc::delete_catalog_app(file.string(), reordered["revision"], uuid).status, 200);
+  EXPECT_EQ(launch(uuid), result_e::not_found);
+  EXPECT_EQ(launch(other_uuid), result_e::conflict);
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.instance, before->lifetime.instance);
+  EXPECT_TRUE(rtsp_stream::stop_process_application());
+  EXPECT_EQ(restores, 0);
+}
+
+TEST_F(HostLaunchProcessTest, RejectsAllRequiredDisplayPreparationBeforeExecutingCommands) {
+  const auto catalog = configure_child(true);
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  using preparation_e = config::video_t::dd_t::config_option_e;
+  config::video.dd.configuration_option = preparation_e::ensure_only_display;
+  EXPECT_EQ(launch(uuid), result_e::display_unavailable);
+  config::video.dd.configuration_option = preparation_e::disabled;
+  config::video.dd.force_virtual = true;
+  EXPECT_EQ(launch(uuid), result_e::display_unavailable);
+  config::video.dd.force_virtual = false;
+#ifdef _WIN32
+  proc::test_support::set_host_desktop_available(false);
+  EXPECT_EQ(launch(uuid), result_e::display_unavailable);
+  proc::test_support::set_host_desktop_available(true);
+#endif
+  auto forced = catalog["apps"][0];
+  forced["force-virtual-display"] = true;
+  ASSERT_EQ(proc::save_catalog_app(file.string(), catalog["revision"], forced.dump()).status, 200);
+  EXPECT_EQ(launch(uuid), result_e::display_unavailable);
+  EXPECT_FALSE(fs::exists(output));
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.instance, 0U);
+  EXPECT_EQ(restores, 0);
+}
+
+TEST_F(HostLaunchProcessTest, AuthorizedLegacyPreparationTakesCustodyOfTheSameHostApplication) {
+  const auto catalog = configure_child(true);
+  ASSERT_EQ(launch(catalog["apps"][0]["uuid"]), result_e::launched);
+  const auto active = proc::proc.published_snapshot();
+  const auto credential = test_utils::certificates::generate_ca_credentials("host application viewer");
+  const auto uuid = nvhttp::test_support::add_client("viewer", credential.x509, true);
+  ASSERT_TRUE(nvhttp::update_client(uuid, std::nullopt, permissions::view));
+  const auto client = nvhttp::current_client(uuid, credential.x509);
+  ASSERT_TRUE(client);
+  const SimpleWeb::CaseInsensitiveMultimap args {
+    {"rikey", "00112233445566778899aabbccddeeff"},
+    {"rikeyid", "1"}
+  };
+  auto request = nvhttp::test_support::make_launch_session(*client, args);
+  request->appid = active->lifetime.appid;
+  request->app_uuid = active->lifetime.app_uuid;
+  EXPECT_EQ(rtsp_stream::prepare_launch(request, []() {
+              return 503;
+            }),
+            503);
+  EXPECT_EQ(proc::proc.published_snapshot()->display_cleanup, proc::display_cleanup_e::untouched_host);
+  request = nvhttp::test_support::make_launch_session(*client, args);
+  request->appid = active->lifetime.appid;
+  request->app_uuid = active->lifetime.app_uuid;
+  ASSERT_EQ(rtsp_stream::prepare_launch(request, []() {
+              return 200;
+            }),
+            200);
+  const auto prepared = proc::proc.published_snapshot();
+  EXPECT_EQ(prepared->display_cleanup, proc::display_cleanup_e::prepared_host);
+  EXPECT_EQ(prepared->lifetime.instance, active->lifetime.instance);
+  EXPECT_EQ(rtsp_stream::test_support::pending_launch(), request);
+  EXPECT_TRUE(rtsp_stream::stop_process_application());
+  EXPECT_GT(restores, 0);
+}
+
+TEST_F(HostLaunchProcessTest, OwnerObservesNaturalExitAndRunsUndoWithoutDisplayRestore) {
+  const auto catalog = configure_child();
+  ASSERT_EQ(launch(catalog["apps"][0]["uuid"]), result_e::launched);
+  ASSERT_TRUE(proc::proc.published_snapshot()->lifetime.tracked);
+  std::ofstream {test_dir / "host-launch-release"} << "release";
+  ASSERT_TRUE(until([&]() {
+    return proc::proc.published_snapshot()->display_cleanup == proc::display_cleanup_e::legacy;
+  }));
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.appid, 0);
+  EXPECT_EQ(restores, 0);
+  const auto text = child_output();
+  const auto undo = text.find("undo");
+  ASSERT_NE(undo, std::string::npos);
+  EXPECT_EQ(text.find("undo", undo + 4), std::string::npos);
+}
+
+TEST_F(HostLaunchProcessTest, AutoDetachedLauncherKeepsItsLogicalApplicationUntilStop) {
+  const auto catalog = configure_child();
+  auto app = catalog["apps"][0];
+  app["auto-detach"] = true;
+  ASSERT_EQ(proc::save_catalog_app(file.string(), catalog["revision"], app.dump()).status, 200);
+  ASSERT_EQ(launch(app["uuid"]), result_e::launched);
+  const auto instance = proc::proc.published_snapshot()->lifetime.instance;
+  std::ofstream {test_dir / "host-launch-release"} << "release";
+  ASSERT_TRUE(until([]() {
+    return proc::proc.published_snapshot()->lifetime.placeholder;
+  }));
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.instance, instance);
+  EXPECT_EQ(launch(app["uuid"]), result_e::already_running);
+  EXPECT_TRUE(rtsp_stream::stop_process_application());
+  EXPECT_EQ(restores, 0);
+}
+
+TEST_F(HostLaunchProcessTest, FailedPrepRunsCompletedUndoAndLeavesNoReservation) {
+  const auto catalog = configure_child(false, true);
+  EXPECT_EQ(launch(catalog["apps"][0]["uuid"]), result_e::failed);
+  EXPECT_NE(child_output().find("undo"), std::string::npos);
+  EXPECT_EQ(child_output().find("mode="), std::string::npos);
+  EXPECT_EQ(restores, 0);
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.appid, 0);
+  EXPECT_FALSE(rtsp_stream::test_support::pending_launch());
+}
+
+TEST_F(HostLaunchProcessTest, CommittedDetachedChildKeepsItsIndependentLifetime) {
+  const auto catalog = configure_child(true, false, true);
+  proc::test_support::set_host_child_spawn_hook([&](auto kind, auto pid) {
+    if (kind == child_e::detached) {
+      observe_child(detached_child, pid);
+    }
+  });
+  ASSERT_EQ(launch(catalog["apps"][0]["uuid"]), result_e::launched);
+  ASSERT_TRUE(detached_child.has_value());
+  EXPECT_TRUE(rtsp_stream::stop_process_application());
+  std::error_code error;
+  EXPECT_TRUE(detached_child->running(error));
+  EXPECT_FALSE(error);
+  std::ofstream {test_dir / "host-detached-release"} << "release";
+  EXPECT_TRUE(until([&]() {
+    return !detached_child->running(error);
+  }));
+  EXPECT_FALSE(error);
+  EXPECT_EQ(restores, 0);
+}
+
+TEST_F(HostLaunchProcessTest, StopBeforeSpawnCancelsWithoutCreatingAnApplication) {
+  using namespace std::chrono_literals;
+  const auto catalog = configure_child();
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  std::promise<void> entered, release, stop_queued;
+  const auto gate = release.get_future().share();
+  proc::test_support::set_execute_entry_hook([&]() {
+    entered.set_value();
+    gate.wait();
+  });
+  rtsp_stream::test_support::set_owner_hook([&](std::string_view event) {
+    if (event == "application_stop_queued") {
+      stop_queued.set_value();
+    }
+  });
+  auto first = std::async(std::launch::async, [&]() {
+    return launch(uuid);
+  });
+  std::future<bool> stopped;
+  auto unblock = util::fail_guard([&]() {
+    release.set_value();
+  });
+  ASSERT_EQ(entered.get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(launch(uuid), result_e::busy);
+  EXPECT_FALSE(rtsp_stream::test_support::pending_launch());
+  EXPECT_FALSE(rtsp_stream::set_source_backend([]() {
+    return nullptr;
+  }));
+  stopped = std::async(std::launch::async, []() {
+    return rtsp_stream::stop_process_application();
+  });
+  ASSERT_EQ(stop_queued.get_future().wait_for(2s), std::future_status::ready);
+  release.set_value();
+  unblock.disable();
+  EXPECT_EQ(first.get(), result_e::cancelled);
+  EXPECT_TRUE(stopped.get());
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.instance, 0U);
+  EXPECT_FALSE(fs::exists(output));
+  EXPECT_EQ(restores, 0);
+}
+
+void HostLaunchProcessTest::expect_cancelled_real_prep(bool shutdown) {
+  using namespace std::chrono_literals;
+  const auto catalog = configure_child();
+  auto app = catalog["apps"][0];
+  const auto uuid = app["uuid"].get<std::string>();
+  const auto other_uuid = catalog["apps"][1]["uuid"].get<std::string>();
+  const auto entered = test_dir / "host-prep-entered";
+  const auto release = test_dir / "host-prep-release";
+#ifdef _WIN32
+  const std::string echo = "cmd.exe /D /C echo ";
+  const auto blocked_command = "cmd.exe /D /C host-prep-blocked.cmd";
+  std::ofstream {test_dir / "host-prep-blocked.cmd"}
+    << "@echo off\n"
+       "echo ready >host-prep-entered\n"
+       ":wait\n"
+       "if exist host-prep-release exit /b 0\n"
+       "ping -n 2 127.0.0.1 >nul\n"
+       "goto wait\n";
+#else
+  const std::string echo = "/bin/echo ";
+  const auto blocked_command = "/bin/sh host-prep-blocked.sh";
+  std::ofstream {test_dir / "host-prep-blocked.sh"}
+    << "echo ready >host-prep-entered\n"
+       "while [ ! -e host-prep-release ]; do sleep 0.01; done\n";
+#endif
+  app["prep-cmd"] = proc::catalog::json::array({{{"do", echo + "do-first"}, {"undo", echo + "undo-first"}}, {{"do", echo + "do-second"}, {"undo", echo + "undo-second"}}, {{"do", blocked_command}, {"undo", echo + "undo-unfinished"}}, {{"do", echo + "do-late"}, {"undo", echo + "undo-late"}}});
+  ASSERT_EQ(proc::save_catalog_app(file.string(), catalog["revision"], app.dump()).status, 200);
+  std::promise<boost::process::v1::child> waiting_child;
+  auto exact_child = waiting_child.get_future();
+  unsigned int prep_count = 0;
+  proc::test_support::set_host_child_spawn_hook([&](auto kind, auto pid) {
+    if (kind == child_e::prep && ++prep_count == 3) {
+      boost::process::v1::child observed {pid};
+      observed.detach();
+      waiting_child.set_value(std::move(observed));
+    }
+  });
+  auto starting = std::async(std::launch::async, [&]() {
+    return launch(uuid);
+  });
+  std::future<bool> stopping;
+  auto unblock = util::fail_guard([&]() {
+    std::ofstream {release} << "release";
+  });
+  ASSERT_EQ(exact_child.wait_for(3s), std::future_status::ready);
+  auto child = exact_child.get();
+  ASSERT_TRUE(until([&]() {
+    return fs::exists(entered);
+  }));
+  std::error_code error;
+  ASSERT_TRUE(child.running(error));
+  ASSERT_FALSE(error);
+  EXPECT_EQ(launch(other_uuid), result_e::busy);
+  stopping = std::async(std::launch::async, [shutdown]() {
+    if (shutdown) {
+      rtsp_stream::test_support::stop_owner();
+      return true;
+    }
+    return rtsp_stream::stop_process_application();
+  });
+  ASSERT_EQ(starting.wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(starting.get(), result_e::cancelled);
+  ASSERT_EQ(stopping.wait_for(3s), std::future_status::ready);
+  EXPECT_TRUE(stopping.get());
+  EXPECT_FALSE(fs::exists(release));
+  EXPECT_FALSE(child.running(error));
+  EXPECT_FALSE(error);
+  const auto commands = child_output();
+  const auto first = commands.find("undo-first");
+  const auto second = commands.find("undo-second");
+  ASSERT_NE(first, std::string::npos);
+  ASSERT_NE(second, std::string::npos);
+  EXPECT_LT(second, first);
+  EXPECT_EQ(commands.find("undo-unfinished"), std::string::npos);
+  EXPECT_EQ(commands.find("do-late"), std::string::npos);
+  EXPECT_EQ(commands.find("mode="), std::string::npos);
+  EXPECT_EQ(restores, 0);
+  if (shutdown) {
+    owner.reset();
+    owner = rtsp_stream::test_support::start_owner();
+  }
+  ASSERT_TRUE(until([]() {
+    return !rtsp_stream::test_support::pending_owner_work();
+  }));
+  EXPECT_EQ(launch(other_uuid), result_e::launched);
+}
+
+TEST_F(HostLaunchProcessTest, StopDuringRealPrepDrainsItsChildBeforeUndoAndFurtherAdmission) {
+  expect_cancelled_real_prep(false);
+}
+
+TEST_F(HostLaunchProcessTest, ShutdownDuringRealPrepDrainsItsChildBeforeUndoAndOwnerRestart) {
+  expect_cancelled_real_prep(true);
+}
+
+TEST_F(HostLaunchProcessTest, StopAfterSpawnKeepsAdmissionsBlockedThroughExactRollback) {
+  using namespace std::chrono_literals;
+  const auto catalog = configure_child(false, false, true);
+  std::optional<boost::process::v1::child> main_child;
+  proc::test_support::set_host_child_spawn_hook([&](auto kind, auto pid) {
+    if (kind == child_e::detached) {
+      observe_child(detached_child, pid);
+    } else if (kind == child_e::application) {
+      observe_child(main_child, pid);
+    }
+  });
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  const auto other_uuid = catalog["apps"][1]["uuid"].get<std::string>();
+  std::promise<void> spawned, release_spawn, stop_queued, catalog_queued, undo_started, release_undo;
+  const auto spawn_gate = release_spawn.get_future().share();
+  const auto undo_gate = release_undo.get_future().share();
+  std::atomic_bool first_publication {true};
+  proc::test_support::set_refresh_published_hook([&]() {
+    if (first_publication.exchange(false)) {
+      spawned.set_value();
+      spawn_gate.wait();
+    }
+  });
+  proc::test_support::set_undo_environment_hook([&](const auto &) {
+    undo_started.set_value();
+    undo_gate.wait();
+  });
+  rtsp_stream::test_support::set_owner_hook([&](std::string_view event) {
+    if (event == "application_stop_queued") {
+      stop_queued.set_value();
+    } else if (event == "process_operation_queued") {
+      catalog_queued.set_value();
+    }
+  });
+  auto starting = std::async(std::launch::async, [&]() {
+    return launch(uuid);
+  });
+  std::future<bool> stopping;
+  std::future<proc::catalog_response> deleting;
+  auto unblock_spawn = util::fail_guard([&]() {
+    release_spawn.set_value();
+  });
+  auto unblock_undo = util::fail_guard([&]() {
+    release_undo.set_value();
+  });
+  ASSERT_EQ(spawned.get_future().wait_for(2s), std::future_status::ready);
+  ASSERT_TRUE(main_child.has_value());
+  std::error_code error;
+  EXPECT_TRUE(main_child->running(error));
+  EXPECT_FALSE(error);
+  deleting = std::async(std::launch::async, [&]() {
+    return proc::delete_catalog_app(file.string(), catalog["revision"], uuid);
+  });
+  ASSERT_EQ(catalog_queued.get_future().wait_for(2s), std::future_status::ready);
+  stopping = std::async(std::launch::async, []() {
+    return rtsp_stream::stop_process_application();
+  });
+  ASSERT_EQ(stop_queued.get_future().wait_for(2s), std::future_status::ready);
+  release_spawn.set_value();
+  unblock_spawn.disable();
+  ASSERT_EQ(undo_started.get_future().wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(starting.wait_for(0ms), std::future_status::timeout);
+  EXPECT_EQ(deleting.wait_for(0ms), std::future_status::timeout);
+  ASSERT_TRUE(detached_child.has_value());
+  EXPECT_FALSE(detached_child->running(error));
+  EXPECT_FALSE(error);
+  EXPECT_FALSE(main_child->running(error));
+  EXPECT_FALSE(error);
+  EXPECT_EQ(launch(other_uuid), result_e::busy);
+  EXPECT_FALSE(rtsp_stream::test_support::pending_launch());
+  release_undo.set_value();
+  unblock_undo.disable();
+  EXPECT_EQ(starting.get(), result_e::cancelled);
+  EXPECT_TRUE(stopping.get());
+  EXPECT_EQ(deleting.get().status, 200);
+  const auto after = proc::proc.published_snapshot();
+  EXPECT_NE(after->lifetime.instance, 0U);
+  EXPECT_EQ(after->lifetime.appid, 0);
+  EXPECT_EQ(restores, 0);
+  ASSERT_TRUE(until([]() {
+    return !rtsp_stream::test_support::pending_owner_work();
+  }));
+  EXPECT_EQ(launch(other_uuid), result_e::launched);
+  EXPECT_NE(proc::proc.published_snapshot()->lifetime.instance, after->lifetime.instance);
+}
+
+#ifndef _WIN32
+TEST_F(HostLaunchProcessTest, RollbackStopsOriginalGroupAndThePrimaryThatMovedOutOfIt) {
+  using namespace std::chrono_literals;
+  const auto python = boost::process::v1::search_path("python3");
+  if (python.empty()) {
+    GTEST_SKIP() << "python3 is required for the POSIX process group fixture";
+  }
+  const auto catalog = configure_child();
+  auto app = catalog["apps"][0];
+  const auto uuid = app["uuid"].get<std::string>();
+  app["cmd"] = "\"" + python.string() + "\" host-pending-group.py";
+  ASSERT_EQ(proc::save_catalog_app(file.string(), catalog["revision"], app.dump()).status, 200);
+
+  const auto gate_path = test_dir / "group-release";
+  const auto ready_path = test_dir / "group-ready";
+  const auto channel_path = test_dir / "group-survivor";
+  ASSERT_EQ(mkfifo(channel_path.c_str(), 0600), 0);
+  const int channel = open(channel_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  ASSERT_GE(channel, 0);
+  auto close_channel = util::fail_guard([channel]() {
+    close(channel);
+  });
+  std::ofstream {test_dir / "host-pending-group.py"} << R"py(
+import os
+from pathlib import Path
+import time
+
+release = Path("group-release")
+deadline = time.monotonic() + 15
+
+def await_release():
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+original = os.getpgrp()
+assert original == os.getpid()
+survivor = os.fork()
+if survivor == 0:
+    with open("group-survivor", "wb", buffering=0) as channel:
+        channel.write(b"ready")
+        await_release()
+    os._exit(0)
+
+# The direct child stays in Miranda's session but leaves its original process
+# group. Its child stays in the original group and keeps the FIFO open.
+os.setpgid(0, os.getpgid(os.getppid()))
+assert os.getpgrp() != original
+Path("group-ready").touch()
+await_release()
+)py";
+  const auto survivor_closed = [&]() {
+    pollfd descriptor {channel, POLLIN, 0};
+    return poll(&descriptor, 1, 0) == 1 && (descriptor.revents & POLLHUP);
+  };
+  std::optional<boost::process::v1::child> primary;
+  proc::test_support::set_host_child_spawn_hook([&](auto kind, auto pid) {
+    if (kind == child_e::application) {
+      observe_child(primary, pid);
+    }
+  });
+  std::promise<void> spawned, release_publication, stop_queued;
+  const auto publication_gate = release_publication.get_future().share();
+  proc::test_support::set_refresh_published_hook([&]() {
+    spawned.set_value();
+    publication_gate.wait();
+  });
+  rtsp_stream::test_support::set_owner_hook([&](std::string_view event) {
+    if (event == "application_stop_queued") {
+      stop_queued.set_value();
+    }
+  });
+  auto starting = std::async(std::launch::async, [&]() {
+    return launch(uuid);
+  });
+  std::future<bool> stopping;
+  auto release_scripts = util::fail_guard([&]() {
+    std::ofstream {gate_path} << "release";
+    std::error_code error;
+    if (fs::exists(ready_path, error)) {
+      EXPECT_TRUE(until(survivor_closed));
+    }
+  });
+  auto unblock_publication = util::fail_guard([&]() {
+    release_publication.set_value();
+  });
+  ASSERT_EQ(spawned.get_future().wait_for(2s), std::future_status::ready);
+  ASSERT_TRUE(until([&]() {
+    pollfd descriptor {channel, POLLIN, 0};
+    return fs::exists(ready_path) && poll(&descriptor, 1, 0) == 1 && (descriptor.revents & POLLIN);
+  }));
+  ASSERT_TRUE(primary.has_value());
+  EXPECT_EQ(getpgid(primary->id()), getpgrp());
+  std::error_code error;
+  ASSERT_TRUE(primary->running(error));
+  ASSERT_FALSE(error);
+  EXPECT_FALSE(survivor_closed());
+
+  stopping = std::async(std::launch::async, []() {
+    return rtsp_stream::stop_process_application();
+  });
+  ASSERT_EQ(stop_queued.get_future().wait_for(2s), std::future_status::ready);
+  release_publication.set_value();
+  unblock_publication.disable();
+  ASSERT_EQ(starting.wait_for(3s), std::future_status::ready);
+  EXPECT_EQ(starting.get(), result_e::cancelled);
+  ASSERT_EQ(stopping.wait_for(3s), std::future_status::ready);
+  EXPECT_TRUE(stopping.get());
+  EXPECT_FALSE(fs::exists(gate_path));
+  EXPECT_FALSE(primary->running(error));
+  EXPECT_FALSE(error);
+  EXPECT_TRUE(until(survivor_closed));
+  EXPECT_EQ(restores, 0);
+}
+#endif
+
+TEST_F(HostLaunchProcessTest, ShutdownDrainsUnpublishedStartAndOfflineLaunchCannotStart) {
+  using namespace std::chrono_literals;
+  const auto catalog = configure_child(true);
+  const auto uuid = catalog["apps"][0]["uuid"].get<std::string>();
+  std::promise<void> before_publication, release, shutdown_started;
+  const auto gate = release.get_future().share();
+  proc::test_support::set_refresh_published_hook([&]() {
+    before_publication.set_value();
+    gate.wait();
+  });
+  rtsp_stream::test_support::set_owner_hook([&](std::string_view event) {
+    if (event == "stop_begin") {
+      shutdown_started.set_value();
+    }
+  });
+  auto starting = std::async(std::launch::async, [&]() {
+    return launch(uuid);
+  });
+  std::future<void> stopping;
+  auto unblock = util::fail_guard([&]() {
+    release.set_value();
+  });
+  ASSERT_EQ(before_publication.get_future().wait_for(2s), std::future_status::ready);
+  stopping = std::async(std::launch::async, []() {
+    rtsp_stream::test_support::stop_owner();
+  });
+  ASSERT_EQ(shutdown_started.get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(stopping.wait_for(0ms), std::future_status::timeout);
+  release.set_value();
+  unblock.disable();
+  EXPECT_EQ(starting.get(), result_e::cancelled);
+  stopping.get();
+  EXPECT_EQ(launch(uuid), result_e::busy);
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.appid, 0);
+  EXPECT_EQ(restores, 0);
+}
+
+#ifdef _WIN32
+TEST(ProcessEnvironmentTest, WindowsUserProfileRespectsOnlyExplicitHostLaunchEnvironmentKeys) {
+  boost::process::v1::environment prepared;
+  prepared["SUNSHINE_CLIENT_FPS"] = "60";
+  prepared["sunshine_client_name"] = "";
+  prepared["PATH"] = "configured";
+  prepared["PROFILE_VALUE"] = "configured";
+  constexpr auto entries = L"sUnShInE_CliEnt_Fps=144\0SUNSHINE_CLIENT_NAME=profile\0Path=user\0profile_value=user\0";
+  auto paired = prepared;
+  platf::test_support::merge_user_environment_entries(paired, entries);
+  EXPECT_EQ(paired["SUNSHINE_CLIENT_FPS"].to_string(), "144");
+  EXPECT_EQ(paired["sunshine_client_name"].to_string(), "profile");
+
+  constexpr std::array<std::string_view, 2> launch_keys {"SUNSHINE_CLIENT_FPS", "SUNSHINE_CLIENT_NAME"};
+  platf::test_support::merge_user_environment_entries(prepared, entries, launch_keys);
+  EXPECT_EQ(prepared["SUNSHINE_CLIENT_FPS"].to_string(), "60");
+  EXPECT_TRUE(prepared["sunshine_client_name"].to_string().empty());
+  EXPECT_EQ(prepared["PATH"].to_string(), "user;configured");
+  EXPECT_EQ(prepared["PROFILE_VALUE"].to_string(), "user");
+}
+#endif
 
 TEST(ProcessStateTest, GuardRetainsMutexStorageAcrossQuiescentProcessMoves) {
   std::optional<proc::state_guard_t> retained;

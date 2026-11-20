@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -43,11 +45,13 @@
 #include "uuid.h"
 
 #ifdef _WIN32
-  // from_utf8() string conversion function
+  #include "platform/windows/source_backend.h"
   #include "platform/windows/utf_utils.h"
 
-  // _SH constants for _wfsopen()
   #include <share.h>
+  #include <Windows.h>
+#else
+  #include <sys/wait.h>
 #endif
 
 namespace proc {
@@ -63,6 +67,10 @@ namespace proc {
     std::function<void()> execute_entry_hook;
     std::function<void()> legacy_restore_hook;
     std::function<void()> refresh_published_hook;
+    std::function<void(test_support::host_child_e, boost::process::v1::pid_t)> host_child_spawn_hook;
+  #ifdef _WIN32
+    std::optional<bool> host_desktop_available;
+  #endif
   }  // namespace
 
   namespace test_support {
@@ -88,6 +96,16 @@ namespace proc {
 
     void set_legacy_restore_hook(std::function<void()> hook) {
       legacy_restore_hook = std::move(hook);
+    }
+
+  #ifdef _WIN32
+    void set_host_desktop_available(std::optional<bool> available) {
+      host_desktop_available = available;
+    }
+  #endif
+
+    void set_host_child_spawn_hook(std::function<void(host_child_e, boost::process::v1::pid_t)> hook) {
+      host_child_spawn_hook = std::move(hook);
     }
 
     void set_refresh_published_hook(std::function<void()> hook) {
@@ -193,13 +211,55 @@ namespace proc {
   /**
    * @brief Execute using configured lookup while keeping environment references pinned by the process guard.
    */
-  static boost::process::v1::child run_configured_command(bool elevated, bool interactive, const std::string &command, boost::filesystem::path &directory, const boost::process::v1::environment &env, FILE *output, std::error_code &error, boost::process::v1::group *group) {
+  static boost::process::v1::child run_configured_command(bool elevated, bool interactive, const std::string &command, boost::filesystem::path &directory, const boost::process::v1::environment &env, FILE *output, std::error_code &error, boost::process::v1::group *group, [[maybe_unused]] bool host_origin) {
     const auto resolved = configured_command(command, env);
     if (!resolved) {
       error = std::make_error_code(std::errc::no_such_file_or_directory);
       return {};
     }
+#ifdef _WIN32
+    if (host_origin) {
+      static constexpr std::array keys {
+        "SUNSHINE_APP_ID"sv,
+        "SUNSHINE_APP_NAME"sv,
+        "SUNSHINE_CLIENT_NAME"sv,
+        "SUNSHINE_CLIENT_WIDTH"sv,
+        "SUNSHINE_CLIENT_HEIGHT"sv,
+        "SUNSHINE_CLIENT_FPS"sv,
+        "SUNSHINE_CLIENT_HDR"sv,
+        "SUNSHINE_CLIENT_GCMAP"sv,
+        "SUNSHINE_CLIENT_HOST_AUDIO"sv,
+        "SUNSHINE_CLIENT_ENABLE_SOPS"sv,
+        "SUNSHINE_CLIENT_AUDIO_CONFIGURATION"sv,
+        "SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS"sv
+      };
+      return platf::run_command(elevated, interactive, *resolved, directory, env, output, error, group, keys);
+    }
+#endif
     return platf::run_command(elevated, interactive, *resolved, directory, env, output, error, group);
+  }
+
+  /** @brief Wait for normal prep completion, checking cancellation while the exact child remains live. */
+  static bool wait_host_prep(boost::process::v1::child &child, const std::function<bool()> &cancelled, std::error_code &ec) {
+#ifdef _WIN32
+    DWORD waited;
+    while ((waited = WaitForSingleObject(child.native_handle(), 10)) == WAIT_TIMEOUT) {
+      if (cancelled()) {
+        return false;
+      }
+    }
+    if (waited != WAIT_OBJECT_0) {
+      ec = {static_cast<int>(GetLastError()), std::system_category()};
+    }
+#else
+    while (child.running(ec)) {
+      if (cancelled()) {
+        return false;
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+#endif
+    return true;
   }
 
   void terminate_process_group(boost::process::v1::child &child_process, boost::process::v1::group &group, std::chrono::seconds exit_timeout) {
@@ -350,14 +410,6 @@ namespace proc {
       return 404;
     }
 
-    _app_id = app_id;
-    static std::atomic_uint64_t next_instance {0};
-    _instance = ++next_instance;
-    _managed_source_instance = launch_session->source_generation ? _instance : 0;
-    _managed_source_generation = launch_session->source_generation;
-    _app = *iter;
-    _app_prep_begin = std::begin(_app.prep_cmds);
-    _app_prep_it = _app_prep_begin;
     const auto admission_cancelled = [&]() {
       if (!launch_session->source_generation) {
         return false;
@@ -366,30 +418,76 @@ namespace proc {
       return (launch_session->source_cancel && launch_session->source_cancel->load()) || !current || current->revision != launch_session->authorization_revision || !permissions::allows(current->permissions, permissions::launch);
     };
 
-    // Add Stream-specific environment variables
-    (*_env)["SUNSHINE_APP_ID"] = std::to_string(_app_id);
-    (*_env)["SUNSHINE_APP_NAME"] = _app.name;
-    (*_env)["SUNSHINE_CLIENT_NAME"] = launch_session->client_name;
-    (*_env)["SUNSHINE_CLIENT_WIDTH"] = std::to_string(launch_session->width);
-    (*_env)["SUNSHINE_CLIENT_HEIGHT"] = std::to_string(launch_session->height);
-    (*_env)["SUNSHINE_CLIENT_FPS"] = std::to_string(launch_session->fps);
-    (*_env)["SUNSHINE_CLIENT_HDR"] = launch_session->enable_hdr ? "true" : "false";
-    (*_env)["SUNSHINE_CLIENT_GCMAP"] = std::to_string(launch_session->gcmap);
-    (*_env)["SUNSHINE_CLIENT_HOST_AUDIO"] = launch_session->host_audio ? "true" : "false";
-    (*_env)["SUNSHINE_CLIENT_ENABLE_SOPS"] = launch_session->enable_sops ? "true" : "false";
-    int channelCount = launch_session->surround_info & 65535;
-    switch (channelCount) {
+    const launch_environment_t environment {
+      launch_session->client_name,
+      launch_session->width,
+      launch_session->height,
+      launch_session->fps,
+      launch_session->enable_hdr,
+      launch_session->gcmap,
+      launch_session->host_audio,
+      launch_session->enable_sops,
+      launch_session->surround_info & 65535,
+      launch_session->surround_params
+    };
+    return execute_app(app_id, *iter, environment, launch_session->source_generation, admission_cancelled, created_instance);
+  }
+
+  int proc_t::execute_app(int app_id, ctx_t app, const launch_environment_t &environment, std::uint64_t source_generation, const std::function<bool()> &admission_cancelled, std::uint64_t *created_instance, host_launch_effects_t *host_effects) {
+    assert(_app_id <= 0);
+    if (host_effects) {
+      host_effects->detached.reserve(app.detached.size());
+    }
+    _app = std::move(app);
+    _app_id = app_id;
+    static std::atomic_uint64_t next_instance {0};
+    _instance = ++next_instance;
+    _managed_source_instance = source_generation ? _instance : 0;
+    _managed_source_generation = source_generation;
+    _display_cleanup = host_effects ? display_cleanup_e::untouched_host : display_cleanup_e::legacy;
+    if (host_effects) {
+      host_effects->instance = _instance;
+    }
+    _app_prep_begin = std::begin(_app.prep_cmds);
+    _app_prep_it = _app_prep_begin;
+    auto fg = util::fail_guard([this, host_effects]() {
+      try {
+        if (host_effects) {
+          rollback_host_attempt(*host_effects);
+        } else {
+          terminate();
+        }
+      } catch (...) {
+        BOOST_LOG(error) << "Application launch cleanup failed";
+      }
+    });
+    if (admission_cancelled()) {
+      return 403;
+    }
+
+    // Apply the complete request environment on every fresh start.
+    assign_environment(*_env, "SUNSHINE_APP_ID", std::to_string(_app_id));
+    assign_environment(*_env, "SUNSHINE_APP_NAME", _app.name);
+    assign_environment(*_env, "SUNSHINE_CLIENT_NAME", std::string {environment.client_name});
+    assign_environment(*_env, "SUNSHINE_CLIENT_WIDTH", std::to_string(environment.width));
+    assign_environment(*_env, "SUNSHINE_CLIENT_HEIGHT", std::to_string(environment.height));
+    assign_environment(*_env, "SUNSHINE_CLIENT_FPS", std::to_string(environment.fps));
+    assign_environment(*_env, "SUNSHINE_CLIENT_HDR", environment.hdr ? "true" : "false");
+    assign_environment(*_env, "SUNSHINE_CLIENT_GCMAP", std::to_string(environment.gcmap));
+    assign_environment(*_env, "SUNSHINE_CLIENT_HOST_AUDIO", environment.host_audio ? "true" : "false");
+    assign_environment(*_env, "SUNSHINE_CLIENT_ENABLE_SOPS", environment.enable_sops ? "true" : "false");
+    switch (environment.audio_channels) {
       case 2:
-        (*_env)["SUNSHINE_CLIENT_AUDIO_CONFIGURATION"] = "2.0";
+        assign_environment(*_env, "SUNSHINE_CLIENT_AUDIO_CONFIGURATION", "2.0");
         break;
       case 6:
-        (*_env)["SUNSHINE_CLIENT_AUDIO_CONFIGURATION"] = "5.1";
+        assign_environment(*_env, "SUNSHINE_CLIENT_AUDIO_CONFIGURATION", "5.1");
         break;
       case 8:
-        (*_env)["SUNSHINE_CLIENT_AUDIO_CONFIGURATION"] = "7.1";
+        assign_environment(*_env, "SUNSHINE_CLIENT_AUDIO_CONFIGURATION", "7.1");
         break;
     }
-    (*_env)["SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS"] = launch_session->surround_params;
+    assign_environment(*_env, "SUNSHINE_CLIENT_AUDIO_SURROUND_PARAMS", std::string {environment.surround_params});
 
     if (!_app.output.empty() && _app.output != "null"sv) {
 #ifdef _WIN32
@@ -407,11 +505,6 @@ namespace proc {
     }
 
     std::error_code ec;
-    // Executed when returning from function
-    auto fg = util::fail_guard([this]() {
-      terminate();
-    });
-
     for (; _app_prep_it != std::end(_app.prep_cmds); ++_app_prep_it) {
       if (admission_cancelled()) {
         return 403;
@@ -428,7 +521,7 @@ namespace proc {
                                               find_working_directory(command, *_env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing Do Cmd: ["sv << command << ']';
-      auto child = run_configured_command(cmd.elevated, true, command, working_dir, *_env, _pipe.get(), ec, nullptr);
+      auto child = run_configured_command(cmd.elevated, true, command, working_dir, *_env, _pipe.get(), ec, nullptr, host_effects != nullptr);
 
       if (ec) {
         BOOST_LOG(error) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
@@ -440,12 +533,31 @@ namespace proc {
         }
       }
 
-      child.wait(ec);
+      auto *waiting = &child;
+      if (host_effects && child.valid()) {
+        waiting = &host_effects->prep.emplace(std::move(child));
+#ifdef SUNSHINE_TESTS
+        if (host_child_spawn_hook) {
+          host_child_spawn_hook(test_support::host_child_e::prep, waiting->id());
+        }
+#endif
+        // Poll only the owned prep child. Uncancelled prep has no time limit, and an observed
+        // successful exit reaches the usual iterator increment before the next cancellation check.
+        if (!wait_host_prep(*waiting, admission_cancelled, ec)) {
+          return 403;
+        }
+      }
+      if (!host_effects || !ec) {
+        waiting->wait(ec);
+      }
       if (ec) {
         BOOST_LOG(error) << '[' << command << "] wait failed with error code ["sv << ec << ']';
         return -1;
       }
-      auto ret = child.exit_code();
+      const auto ret = waiting->exit_code();
+      if (host_effects) {
+        host_effects->prep.reset();
+      }
       if (ret != 0) {
         BOOST_LOG(error) << '[' << command << "] exited with code ["sv << ret << ']';
         return -1;
@@ -464,9 +576,16 @@ namespace proc {
                                               find_working_directory(command, *_env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Spawning ["sv << command << "] in ["sv << working_dir << ']';
-      auto child = run_configured_command(_app.elevated, true, command, working_dir, *_env, _pipe.get(), ec, nullptr);
+      auto child = run_configured_command(_app.elevated, true, command, working_dir, *_env, _pipe.get(), ec, nullptr, host_effects != nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't spawn ["sv << command << "]: System: "sv << ec.message();
+      } else if (host_effects) {
+        host_effects->detached.emplace_back(std::move(child));
+#ifdef SUNSHINE_TESTS
+        if (host_child_spawn_hook) {
+          host_child_spawn_hook(test_support::host_child_e::detached, host_effects->detached.back().id());
+        }
+#endif
       } else {
         child.detach();
       }
@@ -484,23 +603,156 @@ namespace proc {
                                               find_working_directory(command, *_env) :
                                               boost::filesystem::path(_app.working_dir);
       BOOST_LOG(info) << "Executing: ["sv << command << "] in ["sv << working_dir << ']';
-      _process = run_configured_command(_app.elevated, true, command, working_dir, *_env, _pipe.get(), ec, &_process_group);
+      _process = run_configured_command(_app.elevated, true, command, working_dir, *_env, _pipe.get(), ec, &_process_group, host_effects != nullptr);
       if (ec) {
         BOOST_LOG(warning) << "Couldn't run ["sv << command << "]: System: "sv << ec.message();
         return -1;
       }
+#ifndef _WIN32
+      if (host_effects && _process.valid()) {
+        _publication->pending_host_primary.store(_instance);
+      }
+#endif
+#ifdef SUNSHINE_TESTS
+      if (host_effects && host_child_spawn_hook) {
+        host_child_spawn_hook(test_support::host_child_e::application, _process.id());
+      }
+#endif
     }
 
     _app_launch_time = std::chrono::steady_clock::now();
+    if (host_effects && admission_cancelled()) {
+      return 403;
+    }
 
-    fg.disable();
-
+    refresh_published();
     if (created_instance) {
       *created_instance = _instance;
     }
-    refresh_published();
-
+    fg.disable();
     return 0;
+  }
+
+  void proc_t::commit_host_attempt(host_launch_effects_t &effects) noexcept {
+    for (auto &child : effects.detached) {
+      child.detach();
+    }
+    effects.detached.clear();
+#ifndef _WIN32
+    auto pending = effects.instance;
+    _publication->pending_host_primary.compare_exchange_strong(pending, 0);
+#endif
+  }
+
+#ifndef _WIN32
+  /** @brief Inspect the direct child without releasing the PID that anchors the pending group. */
+  static bool observe_unreaped_child(pid_t pid, siginfo_t &status) {
+    int observed;
+    do {
+      status = {};
+      observed = waitid(P_PID, static_cast<id_t>(pid), &status, WEXITED | WNOHANG | WNOWAIT);
+    } while (observed == -1 && errno == EINTR);
+    return observed == 0;
+  }
+
+  /** @brief Signal the original group while its launch-assigned PGID still has a direct-child PID anchor. */
+  static bool stop_pending_posix_group(const boost::process::v1::child &child, boost::process::v1::group &group) {
+    if (!group.valid()) {
+      return true;
+    }
+    const auto group_id = group.native_handle();
+    siginfo_t status {};
+    if (!child.valid() || group_id <= 1 || group_id != child.id() || !observe_unreaped_child(child.id(), status)) {
+      BOOST_LOG(error) << "Could not verify the pending application process group for rollback";
+      return false;
+    }
+    // The direct process may have changed groups. waitpid(-group_id) cannot report its
+    // descendants, and a failed wait is not evidence that the original group is empty.
+    if (killpg(group_id, SIGKILL) == -1 && errno != ESRCH) {
+      BOOST_LOG(error) << "Could not stop the pending application process group: "sv << std::generic_category().message(errno);
+      return false;
+    }
+    group.detach();
+    group = boost::process::v1::group {};
+    return true;
+  }
+#endif
+
+  /** @brief Stop and wait only on the native child handle returned by this launch. */
+  static bool drain_uncommitted_child(boost::process::v1::child &child) {
+    std::error_code ec;
+#ifdef _WIN32
+    // Keep the original creation handle, including when exit cannot yet be proved.
+    // Boost's terminate and wait both close their handle.
+    const auto handle = child.native_handle();
+    auto waited = WaitForSingleObject(handle, 0);
+    if (waited == WAIT_TIMEOUT) {
+      waited = TerminateProcess(handle, EXIT_FAILURE) ? WaitForSingleObject(handle, INFINITE) : WaitForSingleObject(handle, 0);
+    }
+    if (waited != WAIT_OBJECT_0) {
+      ec = waited == WAIT_FAILED ? std::error_code {static_cast<int>(GetLastError()), std::system_category()} :
+                                   std::make_error_code(std::errc::operation_not_permitted);
+    }
+#else
+    if (child.running(ec)) {
+      // An unreaped direct child still owns its PID. The process-state guard serializes
+      // this wait with the application's other observers and the process-wide reaper.
+      const auto pid = child.id();
+      if (kill(pid, SIGKILL) == -1 && errno != ESRCH) {
+        ec = {errno, std::generic_category()};
+      } else {
+        int status {};
+        pid_t waited;
+        do {
+          waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        if (waited == -1 && errno != ECHILD) {
+          ec = {errno, std::generic_category()};
+        }
+      }
+    }
+#endif
+    if (ec) {
+      BOOST_LOG(error) << "Pending application command could not be drained: "sv << ec.message();
+      return false;
+    }
+    child.detach();
+    return true;
+  }
+
+  bool proc_t::rollback_host_attempt(host_launch_effects_t &effects) {
+    const auto state = lock_state();
+    if (!effects.instance || _instance != effects.instance) {
+      return false;
+    }
+    if (effects.prep) {
+      if (!drain_uncommitted_child(*effects.prep)) {
+        return false;
+      }
+      effects.prep.reset();
+    }
+#ifndef _WIN32
+    if (!stop_pending_posix_group(_process, _process_group)) {
+      return false;
+    }
+#endif
+    if (_process.valid() && !drain_uncommitted_child(_process)) {
+      return false;
+    }
+    while (!effects.detached.empty()) {
+      if (!drain_uncommitted_child(effects.detached.back())) {
+        return false;
+      }
+      effects.detached.pop_back();
+    }
+#ifndef _WIN32
+    auto pending = effects.instance;
+    _publication->pending_host_primary.compare_exchange_strong(pending, 0);
+#endif
+    if (_app_id > 0) {
+      terminate();
+    }
+    return true;
   }
 
   int proc_t::running() {
@@ -524,9 +776,14 @@ namespace proc {
     // them becoming zombies. This must be synchronized carefully with
     // calls to bp::wait() and platf::process_group_running() which both
     // invoke waitpid() under the hood.
-    auto reaper = util::fail_guard([]() {
-      while (waitpid(-1, nullptr, WNOHANG) > 0);
+    const bool pending_host_primary = _instance && _publication->pending_host_primary.load() == _instance;
+    auto reaper = util::fail_guard([pending_host_primary]() {
+      if (!pending_host_primary) {
+        while (waitpid(-1, nullptr, WNOHANG) > 0);
+      }
     });
+#else
+    constexpr bool pending_host_primary = false;
 #endif
 
     if (_app_id <= 0) {
@@ -537,11 +794,23 @@ namespace proc {
     }
     // The same observation decides logical identity and genuine lifetime. Never reread the
     // child after running() and turn a successful launcher into a false terminal publication.
-    const bool tracked = (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) || _process.running();
+    bool tracked;
+    bool successful_exit;
+#ifndef _WIN32
+    if (pending_host_primary) {
+      siginfo_t status {};
+      tracked = !observe_unreaped_child(_process.id(), status) || !status.si_pid;
+      successful_exit = !tracked && status.si_code == CLD_EXITED && status.si_status == 0;
+    } else
+#endif
+    {
+      tracked = (_app.wait_all && _process_group && platf::process_group_running((std::uintptr_t) _process_group.native_handle())) || _process.running();
+      successful_exit = !tracked && _process && _process.native_exit_code() == 0;
+    }
     if (tracked) {
       return {_app_id, _app.uuid, _instance, true, false};
     }
-    if (_app.auto_detach && _process && _process.native_exit_code() == 0 && std::chrono::steady_clock::now() - _app_launch_time < 5s) {
+    if (_app.auto_detach && successful_exit && std::chrono::steady_clock::now() - _app_launch_time < 5s) {
       BOOST_LOG(info) << "App exited gracefully within 5 seconds of launch. Treating the app as a detached command."sv;
       BOOST_LOG(info) << "Adjust this behavior in the Applications tab or apps.json if this is not what you want."sv;
       placebo = true;
@@ -549,7 +818,7 @@ namespace proc {
     }
 
     // Perform cleanup actions now if needed
-    if (cleanup && _process) {
+    if (cleanup && !pending_host_primary && _process) {
       BOOST_LOG(info) << "App exited with code ["sv << _process.native_exit_code() << ']';
       terminate();
     }
@@ -606,6 +875,7 @@ namespace proc {
     next->lifetime = observe_lifetime(false);
     next->managed_source_instance = _managed_source_instance;
     next->managed_source_generation = _managed_source_generation;
+    next->display_cleanup = _display_cleanup;
     next->operation_in_progress = published_snapshot()->operation_in_progress;
     next->app_name = _app.name;
     next->apps = std::make_shared<const std::vector<ctx_t>>(_apps);
@@ -645,9 +915,31 @@ namespace proc {
     return true;
   }
 
+  void proc_t::claim_legacy_display(int app_id, std::string_view app_uuid) {
+    const auto state = lock_state();
+    if (_display_cleanup != display_cleanup_e::untouched_host || _app_id != app_id || _app.uuid != app_uuid) {
+      return;
+    }
+    auto publication = std::make_shared<published_snapshot_t>(*published_snapshot());
+    publication->display_cleanup = display_cleanup_e::prepared_host;
+    _display_cleanup = publication->display_cleanup;
+    publish_snapshot(std::move(publication));
+  }
+
+  void restore_legacy_display() {
+#ifdef SUNSHINE_TESTS
+    if (legacy_restore_hook) {
+      legacy_restore_hook();
+      return;
+    }
+#endif
+    display_device::revert_configuration();
+  }
+
   void proc_t::terminate() {
     const auto state = lock_state();
     const auto managed_instance = _managed_source_instance;
+    const auto display_cleanup = _display_cleanup;
     _managed_source_instance = 0;
     _managed_source_generation = 0;
     input::terminate_gamepads();
@@ -674,14 +966,18 @@ namespace proc {
         undo_environment_hook(*_env);
       }
 #endif
-      auto child = run_configured_command(cmd.elevated, true, command, working_dir, *_env, _pipe.get(), ec, nullptr);
+      auto child = run_configured_command(cmd.elevated, true, command, working_dir, *_env, _pipe.get(), ec, nullptr, display_cleanup != display_cleanup_e::legacy);
 
       if (ec) {
         BOOST_LOG(warning) << "System: "sv << ec.message();
         continue;
       }
 
-      child.wait();
+      child.wait(ec);
+      if (ec) {
+        BOOST_LOG(warning) << "Undo command wait failed: "sv << ec.message();
+        continue;
+      }
       auto ret = child.exit_code();
 
       if (ret != 0) {
@@ -700,17 +996,13 @@ namespace proc {
       system_tray::update_tray_stopped(proc::proc.get_last_run_app_name());
 #endif
 
-      if (!managed_instance) {
-#ifdef SUNSHINE_TESTS
-        if (legacy_restore_hook) {
-          legacy_restore_hook();
-        } else
-#endif
-          display_device::revert_configuration();
+      if (!managed_instance && display_cleanup != display_cleanup_e::untouched_host) {
+        restore_legacy_display();
       }
     }
 
     _app_id = -1;
+    _display_cleanup = display_cleanup_e::legacy;
     refresh_published();
     if (managed_instance) {
       try {
@@ -1297,7 +1589,7 @@ namespace proc {
     /**
      * @brief Execute process lane -> process state -> state-file preparation, replacement and nonthrowing publication.
      */
-    catalog_response transact_catalog_now(const std::string &file, const std::optional<std::string> &expected, const std::function<void(catalog::json &)> &mutation, const std::optional<std::string> &order = std::nullopt) {
+    catalog_response transact_catalog_now(const std::string &file, const std::optional<std::string> &expected, const std::function<void(catalog::json &)> &mutation, const std::optional<std::string> &order = std::nullopt, const std::pair<int, std::string> *existing = nullptr) {
       catalog_response response;
       try {
         // The owner orders this lane; only the worker acquires process state and the state-file guard.
@@ -1310,7 +1602,8 @@ namespace proc {
         bool ready = false;
         // Polling for a live identity can run application cleanup. Reordering only needs the confirmed pair.
         const auto previous = order ? proc.published_snapshot() : nullptr;
-        const auto active = previous ? std::pair {previous->lifetime.appid, previous->lifetime.app_uuid} : proc.active_identity();
+        const auto active = existing ? *existing : previous ? std::pair {previous->lifetime.appid, previous->lifetime.app_uuid} :
+                                                              proc.active_identity();
         const auto success = http::update_state_file_bytes(file, [&](const std::string &original) -> std::optional<std::string> {
           try {
             const auto current_revision = util::hex(crypto::hash(original)).to_string();
@@ -1327,6 +1620,16 @@ namespace proc {
               throw catalog::error {reload_identity, 409};
             }
             catalog::normalize(tree, allocation_inputs(tree, active));
+            if (existing) {
+              // An idempotent launch verifies the live row without replacing the published
+              // catalog, changing its environment or cleaning up the existing application.
+              const auto present = std::ranges::any_of(tree.at("apps"), [&](const auto &app) {
+                return app.at("uuid") == existing->second && catalog::positive_id(app.at("id")) == existing->first;
+              });
+              response = {present ? 200 : 404, {}};
+              ready = true;
+              return std::nullopt;
+            }
             if (order) {
               if (tree != before) {
                 throw catalog::error {reload_identity, 409};
@@ -1458,6 +1761,72 @@ namespace proc {
       return result;
     }
   }  // namespace
+
+  rtsp_stream::host_launch_result_e proc_t::execute_host(const std::string &catalog_file, const std::string &uuid, bool existing_only, std::optional<std::uint64_t> source_instance, const std::atomic_bool &cancelled, host_launch_effects_t &effects) {
+    using result_e = rtsp_stream::host_launch_result_e;
+    assert(this == &proc && rtsp_stream::on_process_worker());
+#ifdef SUNSHINE_TESTS
+    if (execute_entry_hook) {
+      execute_entry_hook();
+    }
+#endif
+    const auto state = lock_state();
+    if (cancelled.load()) {
+      return result_e::cancelled;
+    }
+    const auto active = observe_lifetime(false);
+    if (active.appid > 0) {
+      const bool source_mismatch = source_instance && (*source_instance ? active.instance != *source_instance : !active.placeholder);
+      if (active.app_uuid != uuid || source_mismatch) {
+        return result_e::conflict;
+      }
+      const std::pair existing {active.appid, active.app_uuid};
+      const auto catalog = transact_catalog_now(catalog_file, std::nullopt, {}, std::nullopt, &existing);
+      if (catalog.status != 200) {
+        return catalog.status == 404 ? result_e::not_found : result_e::failed;
+      }
+      const auto current = observe_lifetime(false);
+      return current.appid == active.appid && current.instance == active.instance && current.app_uuid == uuid ? result_e::already_running : result_e::busy;
+    }
+    if (existing_only) {
+      return result_e::conflict;
+    }
+    if (_app_id > 0 || _managed_source_generation) {
+      return result_e::busy;
+    }
+    if (read_catalog_now(catalog_file).status != 200) {
+      return result_e::failed;
+    }
+    const auto app = std::ranges::find(_apps, uuid, &ctx_t::uuid);
+    if (app == _apps.end()) {
+      return result_e::not_found;
+    }
+    using options = config::video_t::dd_t::config_option_e;
+    if (config::video.dd.configuration_option != options::disabled || config::video.dd.force_virtual || app->force_virtual_display) {
+      return result_e::display_unavailable;
+    }
+#ifdef _WIN32
+  #ifdef SUNSHINE_TESTS
+    const auto available = host_desktop_available.has_value() ? host_desktop_available : platf::source_backend::active_desktop_available();
+  #else
+    const auto available = platf::source_backend::active_desktop_available();
+  #endif
+    if (!available.value_or(false)) {
+      return result_e::display_unavailable;
+    }
+#endif
+    if (cancelled.load()) {
+      return result_e::cancelled;
+    }
+    constexpr launch_environment_t fallback {"", 1920, 1080, 60, false, 0, false, false, 2, ""};
+    const auto status = execute_app(std::stoi(app->id), *app, fallback, 0, [&]() {
+      return cancelled.load();
+    },
+                                    nullptr,
+                                    &effects);
+    return status == 0 ? result_e::launched : status == 403 ? result_e::cancelled :
+                                                              result_e::failed;
+  }
 
   catalog_response read_catalog(const std::string &file) {
     return transact_catalog(file, std::nullopt, {});
