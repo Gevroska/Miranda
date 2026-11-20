@@ -2716,10 +2716,14 @@ TEST_F(AppCatalogApiTest, CatalogRequestsAndStopReachTheSingleListenerDuringHost
   const auto duplicate = client->request("POST", launch_path, "", request_headers);
   EXPECT_EQ(duplicate->status_code, "503 Service Unavailable");
   EXPECT_EQ(nlohmann::json::parse(duplicate->content.string()).at("result"), "busy");
-  EXPECT_EQ(client->request("GET", "/api/csrf-token", "", request_headers)->status_code, "200 OK");
+  const auto renewed_token = client->request("GET", "/api/csrf-token", "", request_headers);
+  ASSERT_EQ(renewed_token->status_code, "200 OK");
+  auto stop_headers = request_headers;
+  stop_headers.erase("X-CSRF-Token");
+  stop_headers.emplace("X-CSRF-Token", nlohmann::json::parse(renewed_token->content.string()).at("csrf_token").get<std::string>());
 
-  stop = std::async(std::launch::async, [&]() {
-    return client->request("POST", "/api/apps/close", "", request_headers);
+  stop = std::async(std::launch::async, [&, stop_headers = std::move(stop_headers)]() {
+    return client->request("POST", "/api/apps/close", "", stop_headers);
   });
   EXPECT_EQ(stop_received.get_future().wait_for(2s), std::future_status::ready);
   EXPECT_EQ(launch.wait_for(0s), std::future_status::timeout);
