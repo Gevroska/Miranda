@@ -206,6 +206,12 @@ namespace SimpleWeb {
     void handle_handshake(const std::shared_ptr<Session> &session, const error_code &ec);
 
     /**
+     * @brief Read a bounded request prefix to select a denial format without dispatching a handler.
+     * @param session TLS session with a rejected client certificate.
+     */
+    void reject_unverified_request(const std::shared_ptr<Session> &session);
+
+    /**
      * @brief Accept the next connection while retaining callback lifetime guards.
      */
     void accept() override;

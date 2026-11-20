@@ -389,12 +389,14 @@ namespace {
      * @brief Start a production listener whose test route creates real launch metadata.
      * @param authenticate Whether to install the production TLS certificate verifier.
      * @param gamestream Whether to install the actual protected GameStream routes.
+     * @param request_timeout_seconds Deadline for a peer to send a request.
      */
-    void start_server(bool authenticate = true, bool gamestream = false) {
+    void start_server(bool authenticate = true, bool gamestream = false, long request_timeout_seconds = 5) {
       server = nvhttp::test_support::make_https_server(certificate_file.string(), private_key_file.string(), handler_scope, authenticate);
       server->io_service = std::make_shared<boost::asio::io_context>();
       server->config.address = "127.0.0.1";
       server->config.port = 0;
+      server->config.timeout_request = request_timeout_seconds;
       if (server->verify) {
         auto verifier = server->verify;
         server->verify = [this, verifier = std::move(verifier)](SSL *ssl) {
@@ -528,9 +530,10 @@ namespace {
     /**
      * @brief Read one HTTP response while preserving any buffered pipelined successor.
      * @param client Client receiving the response.
+     * @param status Expected HTTP status code and reason phrase.
      * @return Response body, or an empty value after a failed assertion.
      */
-    std::string read_response(client_t &client) {
+    std::string read_response(client_t &client, std::string_view status = "200 OK") {
       auto completion = std::make_shared<completion_t>();
       boost::asio::async_read_until(client.socket, client.incoming, "\r\n\r\n", [completion](const auto &error, std::size_t) {
         completion->error = error;
@@ -550,7 +553,7 @@ namespace {
       std::istream response {&client.incoming};
       std::string line;
       std::getline(response, line);
-      EXPECT_EQ(line, "HTTP/1.1 200 OK\r") << catalog_failure_markers();
+      EXPECT_EQ(line, std::string {"HTTP/1.1 "}.append(status).append("\r")) << catalog_failure_markers();
       std::size_t content_length = 0;
       bool has_content_length = false;
       while (std::getline(response, line) && line != "\r") {
@@ -768,7 +771,34 @@ namespace {
     start_server();
     const auto unknown = crypto::gen_creds("Sunshine HTTPS unknown client", 2048);
     auto client = connect_client(&unknown);
+    send(*client, "GET /serverinfo?uniqueid=UNKNOWN HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     EXPECT_NE(read_response(*client).find("status_code=\"401\""), std::string::npos);
+    EXPECT_TRUE(launches.empty());
+  }
+
+  TEST_F(HttpsClientIdentityTest, UnknownCertificateReturnsAnHttpErrorForClipboard) {
+    start_server();
+    const auto unknown = crypto::gen_creds("Sunshine HTTPS unknown clipboard client", 2048);
+    const auto client = connect_client(&unknown);
+    send(*client, "GET /actions/clipboard?type=text HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(read_response(*client, "401 Unauthorized").empty());
+    EXPECT_TRUE(launches.empty());
+  }
+
+  TEST_F(HttpsClientIdentityTest, UnknownCertificateWithoutARequestClosesAtTheDeadline) {
+    start_server(true, false, 1);
+    const auto unknown = crypto::gen_creds("Sunshine HTTPS idle unknown client", 2048);
+    const auto client = connect_client(&unknown);
+    auto completion = std::make_shared<completion_t>();
+    boost::asio::async_read_until(client->socket, client->incoming, "\r\n", [completion](const auto &error, std::size_t) {
+      completion->error = error;
+      completion->done = true;
+    });
+    ASSERT_TRUE(run_until([&]() {
+      return completion->done;
+    }));
+    EXPECT_TRUE(completion->error);
+    EXPECT_EQ(client->incoming.size(), 0U);
     EXPECT_TRUE(launches.empty());
   }
 

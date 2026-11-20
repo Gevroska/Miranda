@@ -55,6 +55,25 @@
 
 using namespace std::literals;
 
+namespace {
+  constexpr auto clipboard_path = "/actions/clipboard"sv;
+
+  /** @brief Recognize an exact clipboard target from a rejected connection's request line. */
+  bool is_clipboard_request_line(std::string_view line) {
+    const auto target_start = line.find(' ');
+    if (target_start == std::string_view::npos) {
+      return false;
+    }
+    const auto uri = line.substr(target_start + 1);
+    const auto target_end = uri.find(' ');
+    if (target_end == std::string_view::npos) {
+      return false;
+    }
+    const auto target = uri.substr(0, target_end);
+    return target.substr(0, target.find('?')) == clipboard_path;
+  }
+}  // namespace
+
 namespace SimpleWeb {
   Server<nvhttp::SunshineHTTPS>::Server(const std::string &certification_file, const std::string &private_key_file):
       ServerBase<nvhttp::SunshineHTTPS>::ServerBase(443) {
@@ -89,7 +108,7 @@ namespace SimpleWeb {
       if (verify) {
         session->connection->socket->verified_client = verify(session->connection->socket->native_handle());
         if (!session->connection->socket->verified_client) {
-          this->write(session, on_verify_failed);
+          reject_unverified_request(session);
           return;
         }
       }
@@ -97,6 +116,28 @@ namespace SimpleWeb {
     } else if (this->on_error) {
       this->on_error(session->request, ec);
     }
+  }
+
+  void Server<nvhttp::SunshineHTTPS>::reject_unverified_request(const std::shared_ptr<Session> &session) {
+    constexpr std::size_t max_request_line = 8192;
+    auto prefix = std::make_shared<asio::streambuf>(max_request_line);
+    session->connection->set_timeout(config.timeout_request);
+    asio::async_read_until(*session->connection->socket, *prefix, "\r\n", [this, session, prefix](const error_code &error, std::size_t) {
+      if (auto lock = session->connection->handler_runner->continue_lock(); lock) {
+        session->connection->cancel_timeout();
+        if (error) {
+          session->connection->close();
+          return;
+        }
+        std::istream input {prefix.get()};
+        std::string line;
+        std::getline(input, line);
+        if (is_clipboard_request_line(line)) {
+          session->request->path = clipboard_path;
+        }
+        this->write(session, on_verify_failed);
+      }
+    });
   }
 
   void Server<nvhttp::SunshineHTTPS>::accept() {
@@ -540,6 +581,12 @@ namespace nvhttp {
    * @param request Request rejected by client authorization.
    */
   void unauthorized(resp_https_t response, req_https_t request) {
+    response->close_connection_after_response = true;
+    if (request->path == clipboard_path) {
+      const SimpleWeb::CaseInsensitiveMultimap headers {{"Cache-Control", "no-store"}};
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized, headers);
+      return;
+    }
     pt::ptree tree;
     tree.put("root.<xmlattr>.status_code", 401);
     tree.put("root.<xmlattr>.query", request->path);
@@ -547,7 +594,6 @@ namespace nvhttp {
     std::ostringstream data;
     pt::write_xml(data, tree);
     response->write(data.str());
-    response->close_connection_after_response = true;
   }
 
   /**
