@@ -1258,14 +1258,26 @@ namespace confighttp {
   }
 
   /**
+   * @brief Leave the listener available for Stop while host launch holds the process lane.
+   */
+  static bool app_catalog_available(const resp_https_t &response, bool launch_pending) {
+    if (!launch_pending) {
+      return true;
+    }
+    response->write(SimpleWeb::StatusCode::server_error_service_unavailable, R"({"status":false,"error":"Application catalog is busy"})", {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}});
+    return false;
+  }
+
+  /**
    * @brief Get the list of available applications.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param launch_pending Whether an outstanding Web launch occupies the process lane.
    *
    * @api_examples{/api/apps|:| GET|:| null}
    */
-  void getApps(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+  void getApps(const resp_https_t &response, const req_https_t &request, bool launch_pending) {
+    if (!authenticate(response, request) || !app_catalog_available(response, launch_pending)) {
       return;
     }
 
@@ -1286,6 +1298,7 @@ namespace confighttp {
    * @brief Save an application using an If-Match content revision and immutable UUID; index=-1 creates a server-assigned identity.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param launch_pending Whether an outstanding Web launch occupies the process lane.
    * The body for the post request should be JSON serialized in the following format:
    * @code{.json}
    * {
@@ -1314,7 +1327,7 @@ namespace confighttp {
    *
    * @api_examples{/api/apps|:| POST|:| {"name":"Hello, World!","index":-1}}
    */
-  void saveApp(const resp_https_t &response, const req_https_t &request) {
+  void saveApp(const resp_https_t &response, const req_https_t &request, bool launch_pending) {
     if (!check_content_type(response, request, "application/json")) {
       return;
     }
@@ -1323,7 +1336,7 @@ namespace confighttp {
     }
 
     std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
+    if (!validate_csrf_token(response, request, client_id) || !app_catalog_available(response, launch_pending)) {
       return;
     }
 
@@ -1340,12 +1353,16 @@ namespace confighttp {
    * @brief Save a complete application order using the revision returned by GET /api/apps.
    * @param response The HTTP response object.
    * @param request The authenticated JSON request with one If-Match header.
+   * @param launch_pending Whether an outstanding Web launch occupies the process lane.
    *
    * @api_examples{/api/apps/order|:| PUT|:| {"order":["11111111-1111-1111-1111-111111111111"]}}
    */
-  void reorderApps(const resp_https_t &response, const req_https_t &request) {
+  void reorderApps(const resp_https_t &response, const req_https_t &request, bool launch_pending) {
     using enum SimpleWeb::StatusCode;
     if (!authenticate(response, request) || !validate_csrf_token(response, request, get_client_id(request))) {
+      return;
+    }
+    if (!app_catalog_available(response, launch_pending)) {
       return;
     }
     if (request->header.count("Content-Type") > 1) {
@@ -1380,6 +1397,125 @@ namespace confighttp {
     response->write(static_cast<SimpleWeb::StatusCode>(result.status), result.body, {{"Content-Type", "application/json"}});
   }
 
+  using host_app_launcher_t = std::function<void(std::string, std::string, std::function<void(rtsp_stream::host_launch_result_e)>)>;
+
+  struct app_catalog_requests_t {
+    resp_https_t launch_response;  ///< Accessed on the listener thread, then released during shutdown after join.
+  };
+
+  struct app_catalog_listener_guard_t final: platf::deinit_t {
+    std::shared_ptr<app_catalog_requests_t> requests = std::make_shared<app_catalog_requests_t>();  ///< Response custody for this listener.
+
+    ~app_catalog_listener_guard_t() override {
+      // Simple-Web-Server's response deleter references its server. Release it while the stopped listener still exists.
+      requests->launch_response.reset();
+    }
+  };
+
+  /**
+   * @brief Write a bounded result for an authenticated host launch request.
+   */
+  static void send_host_launch_response(const resp_https_t &response, SimpleWeb::StatusCode code, std::string_view result, std::string_view error = {}) {
+    nlohmann::json body {{"status", error.empty()}, {"result", result}};
+    if (!error.empty()) {
+      body["error"] = error;
+    }
+    response->write(code, body.dump(), {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}});
+  }
+
+  /**
+   * @brief Convert the owner's result into the fixed configuration API response.
+   */
+  static void finish_host_launch(const resp_https_t &response, rtsp_stream::host_launch_result_e result) {
+    using enum SimpleWeb::StatusCode;
+    using enum rtsp_stream::host_launch_result_e;
+
+    switch (result) {
+      case launched:
+        return send_host_launch_response(response, success_ok, "launched");
+      case already_running:
+        return send_host_launch_response(response, success_ok, "already_running");
+      case invalid_selector:
+        return send_host_launch_response(response, client_error_bad_request, "invalid_selector", "Invalid application UUID");
+      case not_found:
+        return send_host_launch_response(response, client_error_not_found, "not_found", "Application not found");
+      case conflict:
+        return send_host_launch_response(response, client_error_conflict, "conflict", "Host launch conflict");
+      case busy:
+        return send_host_launch_response(response, server_error_service_unavailable, "busy", "Host launch is busy");
+      case display_unavailable:
+        return send_host_launch_response(response, server_error_service_unavailable, "display_unavailable", "Required display setup is unavailable for host launch");
+      case cancelled:
+        return send_host_launch_response(response, server_error_service_unavailable, "cancelled", "Host launch was cancelled");
+      case failed:
+        return send_host_launch_response(response, server_error_internal_server_error, "failed", "Application could not be started");
+    }
+  }
+
+  /**
+   * @brief Start an existing application on the host without waiting on the listener.
+   * @param response The HTTPS response receiving the launch result.
+   * @param request The authenticated, CSRF-protected request with no launch parameters.
+   * @param launch_app The owner operation that selects and starts the application.
+   * @param requests The listener's pending request state.
+   * @param listener The I/O context on which to complete the response.
+   *
+   * @api_examples{/api/apps/11111111-1111-1111-1111-111111111111/launch|:| POST|:| null}
+   */
+  static void launchApp(
+    const resp_https_t &response,
+    const req_https_t &request,
+    const host_app_launcher_t &launch_app,
+    const std::shared_ptr<app_catalog_requests_t> &requests,
+    const std::shared_ptr<SimpleWeb::io_context> &listener
+  ) {
+    using enum SimpleWeb::StatusCode;
+    using enum rtsp_stream::host_launch_result_e;
+
+    if (!authenticate(response, request) || !validate_csrf_token(response, request, get_client_id(request))) {
+      return;
+    }
+    if (request->content.size() != 0 || !request->query_string.empty()) {
+      send_host_launch_response(response, client_error_bad_request, "invalid_request", "Host launch requires an empty request body and no query parameters");
+      return;
+    }
+    const auto selector = request->path_match[1].str();
+    auto uuid = proc::catalog::canonical_uuid(selector);
+    if (!uuid || *uuid != selector) {
+      finish_host_launch(response, invalid_selector);
+      return;
+    }
+    if (requests->launch_response) {
+      finish_host_launch(response, busy);
+      return;
+    }
+
+    requests->launch_response = response;
+    try {
+      launch_app(config::stream.file_apps, std::move(*uuid), [listener = std::weak_ptr {listener}, requests = std::weak_ptr {requests}, launch_response = std::weak_ptr {response}](rtsp_stream::host_launch_result_e result) {
+        // Only the HTTPS listener may access or write the pending response.
+        if (const auto executor = listener.lock()) {
+          SimpleWeb::post(*executor, [requests, launch_response, result]() {
+            const auto pending = requests.lock();
+            const auto completed_response = launch_response.lock();
+            if (completed_response && pending && pending->launch_response == completed_response) {
+              pending->launch_response.reset();
+              try {
+                finish_host_launch(completed_response, result);
+              } catch (const std::exception &) {
+                completed_response->close_connection_after_response = true;
+                BOOST_LOG(error) << "Could not write host launch response";
+              }
+            }
+          });
+        }
+      });
+    } catch (...) {
+      requests->launch_response.reset();
+      finish_host_launch(response, failed);
+    }
+  }
+
   /**
    * @brief Close the currently running application.
    * @param response The HTTP response object.
@@ -1410,16 +1546,17 @@ namespace confighttp {
    * @brief Delete an application.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param launch_pending Whether an outstanding Web launch occupies the process lane.
    *
    * @api_examples{/api/apps/11111111-1111-1111-1111-111111111111|:| DELETE|:| null}
    */
-  void deleteApp(const resp_https_t &response, const req_https_t &request) {
+  void deleteApp(const resp_https_t &response, const req_https_t &request, bool launch_pending) {
     if (!authenticate(response, request)) {
       return;
     }
 
     std::string client_id = get_client_id(request);
-    if (!validate_csrf_token(response, request, client_id)) {
+    if (!validate_csrf_token(response, request, client_id) || !app_catalog_available(response, launch_pending)) {
       return;
     }
 
@@ -1705,14 +1842,15 @@ namespace confighttp {
    * @brief Get an application's image.
    * @param response The HTTP response object.
    * @param request The HTTP request object.
+   * @param launch_pending Whether an outstanding Web launch occupies the process lane.
    *
    * @note{The path selects an application by UUID or legacy zero-based index.}
    *
    * @api_examples{/api/covers/11111111-1111-1111-1111-111111111111 |:| GET|:| null}
    * @api_examples{/api/covers/9999 |:| GET|:| null}
    */
-  void getCover(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+  void getCover(const resp_https_t &response, const req_https_t &request, bool launch_pending) {
+    if (!authenticate(response, request) || !app_catalog_available(response, launch_pending)) {
       return;
     }
 
@@ -2606,15 +2744,39 @@ namespace confighttp {
     }
   }
 
-  void configure_app_catalog_routes(https_server_t &server) {
-    server.resource["^/api/apps$"]["GET"] = getApps;
-    server.resource["^/api/apps$"]["POST"] = saveApp;
-    server.resource["^/api/apps/([0-9A-Fa-f-]{36})$"]["DELETE"] = deleteApp;
+  /**
+   * @brief Register the application routes with the selected host launch operation.
+   */
+  static std::unique_ptr<platf::deinit_t> configure_app_catalog_routes(https_server_t &server, host_app_launcher_t launch_app) {
+    auto guard = std::make_unique<app_catalog_listener_guard_t>();
+    const auto requests = guard->requests;
+    const auto catalog_handler = [requests](auto handler) {
+      return [requests, handler](const resp_https_t &response, const req_https_t &request) {
+        handler(response, request, static_cast<bool>(requests->launch_response));
+      };
+    };
+    server.resource["^/api/apps$"]["GET"] = catalog_handler(getApps);
+    server.resource["^/api/apps$"]["POST"] = catalog_handler(saveApp);
+    server.resource["^/api/apps/([0-9A-Fa-f-]{36})$"]["DELETE"] = catalog_handler(deleteApp);
     server.resource["^/api/apps/close$"]["POST"] = closeApp;
-    server.resource["^/api/apps/order$"]["PUT"] = reorderApps;
-    server.resource["^/api/covers/(?:([0-9]+)|([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}))$"]["GET"] = getCover;
+    server.resource["^/api/apps/order$"]["PUT"] = catalog_handler(reorderApps);
+    server.resource["^/api/apps/([^/]*)/launch$"]["POST"] = [&server, requests, launch_app = std::move(launch_app)](const auto &response, const auto &request) {
+      launchApp(response, request, launch_app, requests, server.io_service);
+    };
+    server.resource["^/api/covers/(?:([0-9]+)|([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}))$"]["GET"] = catalog_handler(getCover);
     server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
+    return guard;
   }
+
+  std::unique_ptr<platf::deinit_t> configure_app_catalog_routes(https_server_t &server) {
+    return configure_app_catalog_routes(server, rtsp_stream::launch_host_app_async);
+  }
+
+#ifdef SUNSHINE_TESTS
+  std::unique_ptr<platf::deinit_t> configure_app_catalog_routes_for_testing(https_server_t &server, test_host_launcher_t launch_app) {
+    return configure_app_catalog_routes(server, std::move(launch_app));
+  }
+#endif
 
   /**
    * @brief Start the HTTPS configuration server.
@@ -2652,7 +2814,7 @@ namespace confighttp {
 
     // rest api
     server.resource["^/api/browse$"]["GET"] = browseDirectory;
-    configure_app_catalog_routes(server);
+    const auto app_catalog_routes = configure_app_catalog_routes(server);
     server.resource["^/api/clients/list$"]["GET"] = getClients;
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;
     server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;

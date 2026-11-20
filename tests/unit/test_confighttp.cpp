@@ -13,6 +13,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -116,6 +117,7 @@ X4wnh1bwdiidqpcgyuKossLOPxbS786WmsesaAWPnpoY6M8aija+ALwNNuWWmyMg
 class ConfigHttpTest: public BaseTest {  // NOSONAR(cpp:S3656): protected members are intentional for test fixture subclassing
 protected:
   std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTPS>> server;
+  std::unique_ptr<platf::deinit_t> app_catalog_routes;
   std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTPS>> client;
   std::jthread server_thread;
   unsigned short port = 0;
@@ -129,6 +131,10 @@ protected:
   std::filesystem::path cert_file;
   std::filesystem::path key_file;
   std::filesystem::path web_dir_test_file;
+
+  virtual void configure_app_routes() {
+    app_catalog_routes = confighttp::configure_app_catalog_routes(*server);
+  }
 
   void SetUp() override {
     BaseTest::SetUp();
@@ -205,7 +211,7 @@ protected:
     server->config.timeout_content = 300;
 
     server->resource["^/client-update-test$"]["POST"] = confighttp::updateClient;
-    confighttp::configure_app_catalog_routes(*server);
+    configure_app_routes();
     confighttp::configure_pairing_invitation_routes(*server);
     nvhttp::test_support::set_otp_listener_running(true);
 
@@ -393,13 +399,18 @@ protected:
     client->config.timeout = 5;
   }
 
-  void TearDown() override {
+  void stop_server() {
     if (server) {
       server->stop();
     }
     if (server_thread.joinable()) {
       server_thread.join();
     }
+    app_catalog_routes.reset();
+  }
+
+  void TearDown() override {
+    stop_server();
     confighttp::reset_virtual_input_license_status_provider_for_testing();
     confighttp::reset_permission_statuses_for_testing();
     confighttp::reset_portal_token_path_provider_for_testing();
@@ -2444,6 +2455,285 @@ protected:
     return {std::istreambuf_iterator<char> {file}, std::istreambuf_iterator<char> {}};
   }
 };
+
+/**
+ * @brief Exercise host launch authentication, request validation and response mapping over HTTPS.
+ */
+class AppLaunchApiTest: public AppCatalogApiTest {
+protected:
+  using result_e = rtsp_stream::host_launch_result_e;
+  static constexpr auto app_uuid = "abcdabcd-1111-4111-8111-111111111111";
+  std::atomic<result_e> launch_result {result_e::launched};
+  std::atomic<unsigned int> launch_calls {0};
+  std::atomic_bool defer_result {false};
+  std::promise<confighttp::host_launch_completion_t> deferred_completion;
+
+  void configure_app_routes() override {
+    app_catalog_routes = confighttp::configure_app_catalog_routes_for_testing(*server, [this](std::string catalog, std::string uuid, confighttp::host_launch_completion_t complete) {
+      EXPECT_EQ(catalog, config::stream.file_apps);
+      EXPECT_EQ(uuid, app_uuid);
+      ++launch_calls;
+      if (defer_result) {
+        deferred_completion.set_value(std::move(complete));
+      } else {
+        complete(launch_result.load());
+      }
+    });
+  }
+
+  static std::string launch_path(std::string_view uuid = app_uuid) {
+    return std::format("/api/apps/{}/launch", uuid);
+  }
+};
+
+TEST_F(AppLaunchApiTest, AuthenticatesAndValidatesCsrfBeforeRequestContractOrDispatch) {
+  const auto before = file_bytes(config::stream.file_apps);
+  const auto unauthorized = client->request("POST", launch_path("invalid"), "unexpected");
+  EXPECT_EQ(unauthorized->status_code, "401 Unauthorized");
+
+  auto request_headers = headers(false);
+  request_headers.erase("Content-Type");
+  request_headers.emplace("Origin", "https://example.invalid");
+  const auto missing = client->request("POST", launch_path("invalid"), "unexpected", request_headers);
+  EXPECT_EQ(missing->status_code, "400 Bad Request");
+  EXPECT_EQ(nlohmann::json::parse(missing->content.string()).at("error"), "Missing CSRF token");
+
+  request_headers.emplace("X-CSRF-Token", "invalid");
+  const auto invalid = client->request("POST", launch_path(), "", request_headers);
+  EXPECT_EQ(invalid->status_code, "400 Bad Request");
+  EXPECT_EQ(nlohmann::json::parse(invalid->content.string()).at("error"), "Invalid CSRF token");
+  EXPECT_EQ(launch_calls.load(), 0U);
+  EXPECT_EQ(file_bytes(config::stream.file_apps), before);
+
+  const auto token = client->request("GET", "/api/csrf-token", "", headers(false));
+  ASSERT_EQ(token->status_code, "200 OK");
+  request_headers.find("X-CSRF-Token")->second = nlohmann::json::parse(token->content.string()).at("csrf_token").get<std::string>();
+  EXPECT_EQ(client->request("POST", launch_path(), "", request_headers)->status_code, "200 OK");
+  EXPECT_EQ(launch_calls.load(), 1U);
+
+  request_headers.erase("X-CSRF-Token");
+  request_headers.find("Origin")->second = std::format("https://localhost:{}", port);
+  EXPECT_EQ(client->request("POST", launch_path(), "", request_headers)->status_code, "200 OK");
+  EXPECT_EQ(launch_calls.load(), 2U);
+}
+
+TEST_F(AppLaunchApiTest, RejectsInvalidSelectorsAndAdditionalLaunchParameters) {
+  const auto request_headers = headers();
+  for (const std::string_view selector : {"", "42", "Application", "ABCDABCD-1111-4111-8111-111111111111", "abcdabcd_1111-4111-8111-111111111111", "00000000-0000-0000-0000-000000000000", "3f0c2e18-d464-5c55-8f77-3d6103fefcc2"}) {
+    const auto response = client->request("POST", launch_path(selector), "", request_headers);
+    EXPECT_EQ(response->status_code, "400 Bad Request") << selector;
+    EXPECT_EQ(nlohmann::json::parse(response->content.string()).at("result"), "invalid_selector") << selector;
+  }
+  for (const std::string_view body : {"{}", " ", R"({"cmd":"program","width":1920})"}) {
+    const auto response = client->request("POST", launch_path(), std::string {body}, request_headers);
+    EXPECT_EQ(response->status_code, "400 Bad Request");
+    EXPECT_EQ(nlohmann::json::parse(response->content.string()).at("result"), "invalid_request");
+  }
+  const auto query = client->request("POST", launch_path() + "?width=1920", "", request_headers);
+  EXPECT_EQ(query->status_code, "400 Bad Request");
+  EXPECT_EQ(nlohmann::json::parse(query->content.string()).at("result"), "invalid_request");
+  EXPECT_EQ(client->request("GET", launch_path(), "", request_headers)->status_code, "404 Not Found");
+  EXPECT_EQ(launch_calls.load(), 0U);
+}
+
+TEST_F(AppLaunchApiTest, ReturnsOnlyBoundedOutcomesFromTheLaunchOperation) {
+  struct outcome_t {
+    result_e result;
+    std::string_view code;
+    std::string_view name;
+  };
+
+  constexpr std::array outcomes {
+    outcome_t {result_e::launched, "200", "launched"},
+    outcome_t {result_e::already_running, "200", "already_running"},
+    outcome_t {result_e::invalid_selector, "400", "invalid_selector"},
+    outcome_t {result_e::not_found, "404", "not_found"},
+    outcome_t {result_e::conflict, "409", "conflict"},
+    outcome_t {result_e::busy, "503", "busy"},
+    outcome_t {result_e::display_unavailable, "503", "display_unavailable"},
+    outcome_t {result_e::failed, "500", "failed"},
+    outcome_t {result_e::cancelled, "503", "cancelled"},
+  };
+  const auto request_headers = headers();
+  for (const auto &[result, code, name] : outcomes) {
+    SCOPED_TRACE(name);
+    launch_result = result;
+    const auto response = client->request("POST", launch_path(), "", request_headers);
+    EXPECT_TRUE(response->status_code.starts_with(code)) << response->status_code;
+    const auto content_type = response->header.find("Content-Type");
+    ASSERT_NE(content_type, response->header.end());
+    EXPECT_EQ(content_type->second, "application/json");
+    const auto cache_control = response->header.find("Cache-Control");
+    ASSERT_NE(cache_control, response->header.end());
+    EXPECT_EQ(cache_control->second, "no-store");
+    const auto bytes = response->content.string();
+    const auto body = nlohmann::json::parse(bytes);
+    const bool success = code == "200";
+    EXPECT_EQ(body.at("status"), success);
+    EXPECT_EQ(body.at("result"), name);
+    EXPECT_EQ(body.size(), success ? 2U : 3U);
+    if (!success) {
+      EXPECT_TRUE(body.at("error").is_string());
+    }
+    EXPECT_LE(bytes.size(), 150U);
+    EXPECT_FALSE(bytes.contains(config::stream.file_apps));
+    EXPECT_FALSE(bytes.contains(app_uuid));
+  }
+  EXPECT_EQ(launch_calls.load(), outcomes.size());
+}
+
+TEST_F(AppLaunchApiTest, ListenerShutdownReleasesAResponseBeforeTheLateOwnerCompletion) {
+  defer_result = true;
+  auto captured = deferred_completion.get_future();
+  const auto request_headers = headers();
+  auto request = std::async(std::launch::async, [this, request_headers]() {
+    return client->request("POST", launch_path(), "", request_headers);
+  });
+  ASSERT_EQ(captured.wait_for(2s), std::future_status::ready);
+  auto complete = captured.get();
+
+  stop_server();
+  server.reset();
+  EXPECT_THROW(request.get(), SimpleWeb::system_error);
+  EXPECT_NO_THROW(complete(result_e::launched));
+}
+
+TEST_F(AppCatalogApiTest, AuthenticatedHostLaunchReachesTheOwnerWithoutAClientSession) {
+  const auto previous_display = config::video.dd;
+  auto restore_display = util::fail_guard([&]() {
+#ifdef _WIN32
+    proc::test_support::set_host_desktop_available(std::nullopt);
+#endif
+    config::video.dd = previous_display;
+  });
+  config::video.dd.configuration_option = config::video_t::dd_t::config_option_e::disabled;
+  config::video.dd.force_virtual = false;
+#ifdef _WIN32
+  proc::test_support::set_host_desktop_available(true);
+#endif
+  constexpr auto requested_uuid = "bbbbbbbb-2222-4222-8222-222222222222";
+  constexpr auto other_uuid = "abcdabcd-1111-4111-8111-111111111111";
+  const auto launch_path = std::format("/api/apps/{}/launch", requested_uuid);
+  const auto other_path = std::format("/api/apps/{}/launch", other_uuid);
+  const nlohmann::json catalog {
+    {"env", nlohmann::json::object()},
+    {"apps", {{{"name", "Desktop"}, {"uuid", other_uuid}, {"exclude-global-prep-cmd", true}}, {{"name", "Desktop"}, {"uuid", requested_uuid}, {"exclude-global-prep-cmd", true}}}},
+  };
+  std::ofstream {config::stream.file_apps} << catalog;
+
+  const auto clients = nvhttp::get_all_clients();
+  auto owner = rtsp_stream::test_support::start_owner();
+  const auto request_headers = headers();
+  const auto launch = client->request("POST", launch_path, "", request_headers);
+  ASSERT_EQ(launch->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(launch->content.string()).at("result"), "launched");
+  const auto lifetime = proc::proc.observe_lifetime(false);
+  EXPECT_EQ(lifetime.app_uuid, requested_uuid);
+  EXPECT_GT(lifetime.instance, 0U);
+
+  const auto repeat = client->request("POST", launch_path, "", request_headers);
+  ASSERT_EQ(repeat->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(repeat->content.string()).at("result"), "already_running");
+  const auto conflict = client->request("POST", other_path, "", request_headers);
+  EXPECT_EQ(conflict->status_code, "409 Conflict");
+  EXPECT_EQ(proc::proc.observe_lifetime(false).instance, lifetime.instance);
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+  EXPECT_EQ(nvhttp::get_all_clients(), clients);
+
+  EXPECT_EQ(client->request("POST", "/api/apps/close", "", request_headers)->status_code, "200 OK");
+  EXPECT_EQ(proc::proc.running(), 0);
+}
+
+TEST_F(AppCatalogApiTest, CatalogRequestsAndStopReachTheSingleListenerDuringHostPreparation) {
+  const auto previous_display = config::video.dd;
+  auto restore = util::fail_guard([&]() {
+    proc::test_support::set_execute_entry_hook({});
+    rtsp_stream::test_support::set_owner_hook({});
+#ifdef _WIN32
+    proc::test_support::set_host_desktop_available(std::nullopt);
+#endif
+    config::video.dd = previous_display;
+  });
+  config::video.dd.configuration_option = config::video_t::dd_t::config_option_e::disabled;
+  config::video.dd.force_virtual = false;
+#ifdef _WIN32
+  proc::test_support::set_host_desktop_available(true);
+#endif
+  constexpr auto uuid = "abcdabcd-1111-4111-8111-111111111111";
+  const auto app_path = std::format("/api/apps/{}", uuid);
+  const auto launch_path = app_path + "/launch";
+  const auto cover_path = std::format("/api/covers/{}", uuid);
+  const nlohmann::json catalog {
+    {"env", nlohmann::json::object()},
+    {"apps", {{{"name", "Desktop"}, {"uuid", uuid}, {"exclude-global-prep-cmd", true}}}},
+  };
+  std::ofstream {config::stream.file_apps} << catalog;
+
+  std::promise<void> entering_preparation;
+  std::promise<void> release_preparation;
+  const auto proceed = release_preparation.get_future().share();
+  proc::test_support::set_execute_entry_hook([&entering_preparation, proceed]() {
+    entering_preparation.set_value();
+    proceed.wait();
+  });
+  std::promise<void> stop_received;
+  rtsp_stream::test_support::set_owner_hook([&](std::string_view event) {
+    if (event == "application_stop_queued") {
+      stop_received.set_value();
+    }
+  });
+  auto owner = rtsp_stream::test_support::start_owner();
+
+  using https_client_t = SimpleWeb::Client<SimpleWeb::HTTPS>;
+  using response_t = std::shared_ptr<https_client_t::Response>;
+  const auto request_headers = headers();
+  std::future<response_t> launch;
+  std::future<response_t> stop;
+  auto release_on_error = util::fail_guard([&]() {
+    release_preparation.set_value();
+  });
+  launch = std::async(std::launch::async, [&]() {
+    https_client_t launching_client {std::format("localhost:{}", port), false};
+    launching_client.config.timeout = 20;
+    return launching_client.request("POST", launch_path, "", request_headers);
+  });
+  ASSERT_EQ(entering_preparation.get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(launch.wait_for(0s), std::future_status::timeout);
+  EXPECT_EQ(client->request("GET", "/api/apps")->status_code, "401 Unauthorized");
+  auto missing_csrf = headers(false);
+  missing_csrf.emplace("Origin", "https://example.invalid");
+  EXPECT_EQ(client->request("POST", "/api/apps", "{}", missing_csrf)->status_code, "400 Bad Request");
+
+  const auto expect_catalog_busy = [](const response_t &response) {
+    EXPECT_EQ(response->status_code, "503 Service Unavailable");
+    EXPECT_EQ(nlohmann::json::parse(response->content.string()), (nlohmann::json {{"status", false}, {"error", "Application catalog is busy"}}));
+  };
+  expect_catalog_busy(client->request("GET", "/api/apps", "", request_headers));
+  expect_catalog_busy(client->request("GET", cover_path, "", request_headers));
+  expect_catalog_busy(client->request("POST", "/api/apps", "{}", request_headers));
+  expect_catalog_busy(client->request("DELETE", app_path, "", request_headers));
+  expect_catalog_busy(client->request("PUT", "/api/apps/order", "{}", request_headers));
+  const auto duplicate = client->request("POST", launch_path, "", request_headers);
+  EXPECT_EQ(duplicate->status_code, "503 Service Unavailable");
+  EXPECT_EQ(nlohmann::json::parse(duplicate->content.string()).at("result"), "busy");
+  EXPECT_EQ(client->request("GET", "/api/csrf-token", "", request_headers)->status_code, "200 OK");
+
+  stop = std::async(std::launch::async, [&]() {
+    return client->request("POST", "/api/apps/close", "", request_headers);
+  });
+  EXPECT_EQ(stop_received.get_future().wait_for(2s), std::future_status::ready);
+  EXPECT_EQ(launch.wait_for(0s), std::future_status::timeout);
+  release_preparation.set_value();
+  release_on_error.disable();
+
+  EXPECT_EQ(stop.get()->status_code, "200 OK");
+  const auto cancelled = launch.get();
+  EXPECT_EQ(cancelled->status_code, "503 Service Unavailable");
+  EXPECT_EQ(nlohmann::json::parse(cancelled->content.string()).at("result"), "cancelled");
+  EXPECT_EQ(proc::proc.running(), 0);
+  EXPECT_EQ(rtsp_stream::session_count(), 0);
+  EXPECT_EQ(client->request("GET", "/api/apps", "", request_headers)->status_code, "200 OK");
+}
 
 /**
  * @brief Start the real catalog handler with initialized, valid or unavailable shortcut identity.

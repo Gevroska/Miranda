@@ -374,13 +374,25 @@ describe('Apps page', () => {
       }
       throw new Error('Unexpected request ' + url)
     }))
-    const translate = (key, params) => params?.position ? `${key} ${params.name} ${params.position}` : key
+    const translate = (key, params) => {
+      if (params?.position) return `${key} ${params.name} ${params.position}`
+      if (key.startsWith('apps.host_launch_') && params?.name) return `${key} ${params.name}`
+      return key
+    }
     page = mount(Apps, { attachTo, global: { mocks: { $t: translate }, stubs: { 'i18n-t': true } } })
     await flushPromises()
   }
 
   function downloadButton(card = page) {
     return card.findAll('button').find(button => button.text() === downloadLabel)
+  }
+
+  function launchButton(card = page) {
+    return card.findAll('button').find(button => ['apps.host_launch', 'apps.host_launch_pending'].includes(button.text()))
+  }
+
+  function launchResponse(status, result) {
+    return { status, json: async () => ({ status: status === 200, result, error: 'Private diagnostic' }) }
   }
 
   afterEach(() => {
@@ -579,6 +591,148 @@ describe('Apps page', () => {
     expect(page.vm.catalogRevision).toBe('revision-B')
   })
 
+  describe('launch on host', () => {
+    it('posts the selected stable UUID without shortcut metadata or a body', async () => {
+      await mountApps({
+        host_uuid: null,
+        apps: [
+          { uuid: appUuid, id: '42', name: 'Room A' },
+          { uuid: otherAppUuid, id: '43', name: 'Room A' },
+        ],
+      })
+      await page.get('#app-search').setValue('room')
+      await page.get('.apps-toolbar button[aria-pressed]').trigger('click')
+      expect(page.find(open).exists()).toBe(false)
+      apiFetch.mockResolvedValueOnce(launchResponse(200, 'launched'))
+
+      await launchButton(page.findAll('.app-card')[1]).trigger('click')
+      await flushPromises()
+      expect(apiFetch).toHaveBeenCalledExactlyOnceWith(`./api/apps/${otherAppUuid}/launch`, { method: 'POST', redirect: 'error' })
+      expect(page.get('[role="status"]').text()).toBe('apps.host_launch_started Room A')
+      expect(fetchCatalog).toHaveBeenCalledOnce()
+    })
+
+    it.each([
+      [200, 'already_running', 'already_running'],
+      [400, 'invalid_selector', 'denied'],
+      [401, undefined, 'denied'],
+      [403, undefined, 'denied'],
+      [404, 'not_found', 'not_found'],
+      [409, 'conflict', 'conflict'],
+      [500, 'failed', 'failed'],
+      [503, 'busy', 'busy'],
+      [503, 'display_unavailable', 'display_unavailable'],
+      [503, 'cancelled', 'cancelled'],
+    ])('shows the bounded response for HTTP %s %s', async (status, result, message) => {
+      await mountApps()
+      apiFetch.mockResolvedValueOnce(launchResponse(status, result))
+      await launchButton().trigger('click')
+      await flushPromises()
+      expect(page.get('[role="status"]').text()).toBe(`apps.host_launch_${message} R&D + 50%`)
+      expect(apiFetch).toHaveBeenCalledOnce()
+      expect(launchButton().element.disabled).toBe(false)
+    })
+
+    it('shows a denial for the existing CSRF response', async () => {
+      await mountApps()
+      apiFetch.mockResolvedValueOnce({
+        status: 400,
+        json: async () => ({ status: false, status_code: 400, error: 'Missing CSRF token' }),
+      })
+      await launchButton().trigger('click')
+      await flushPromises()
+      expect(page.get('[role="status"]').text()).toBe('apps.host_launch_denied R&D + 50%')
+      expect(apiFetch).toHaveBeenCalledOnce()
+    })
+
+    it.each([
+      ['connection lost', () => Promise.reject(new Error('Connection lost'))],
+      ['unreadable response', () => Promise.resolve({ status: 200, json: async () => { throw new Error('Bad JSON') } })],
+      ['unconfirmed success', () => Promise.resolve(launchResponse(200, undefined))],
+      ['mismatched result', () => Promise.resolve(launchResponse(500, 'launched'))],
+      ['gateway timeout', () => Promise.resolve({ status: 504, json: async () => ({ status: false, error: 'Gateway timeout' }) })],
+    ])('shows an uncertain result after %s without issuing another operation', async (_reason, respond) => {
+      await mountApps()
+      apiFetch.mockImplementationOnce(respond)
+      await launchButton().trigger('click')
+      await flushPromises()
+      expect(page.get('[role="status"]').text()).toBe('apps.host_launch_unknown R&D + 50%')
+      expect(apiFetch).toHaveBeenCalledExactlyOnceWith(`./api/apps/${appUuid}/launch`, { method: 'POST', redirect: 'error' })
+      expect(launchButton().element.disabled).toBe(false)
+    })
+
+    it('blocks actions using stale or malformed catalog rows', async () => {
+      await mountApps()
+      const previous = page.vm.apps[0]
+      const refresh = Promise.withResolvers()
+      fetchCatalog.mockReturnValueOnce(refresh.promise)
+      const loading = page.vm.loadApps()
+      await page.vm.$nextTick()
+      expect(launchButton().element.disabled).toBe(true)
+      await page.vm.launchHostApp(previous)
+
+      refresh.resolve(catalogResponse({ apps: [{ uuid: otherAppUuid + '\n', name: 'Room B' }] }))
+      await loading
+      expect(launchButton().element.disabled).toBe(true)
+      await page.vm.launchHostApp(previous)
+      await page.vm.launchHostApp(page.vm.apps[0])
+      expect(apiFetch).not.toHaveBeenCalled()
+    })
+
+    it('ignores the completion after leaving the Apps page', async () => {
+      await mountApps()
+      const response = Promise.withResolvers()
+      apiFetch.mockReturnValueOnce(response.promise)
+      const vm = page.vm
+      const launch = vm.launchHostApp(vm.apps[0])
+      page.unmount()
+      page = undefined
+
+      response.resolve(launchResponse(200, 'launched'))
+      await launch
+      expect(vm.hostLaunchFeedback).toBeNull()
+      expect(apiFetch).toHaveBeenCalledOnce()
+    })
+
+    it('blocks catalog mutations while a launch result is pending', async () => {
+      await mountApps()
+      const vm = page.vm
+      const openEditor = vi.spyOn(vm, 'openEditModal').mockImplementation(() => {})
+      vm.editApp(0)
+      vm.deleteTarget = { uuid: appUuid, name: vm.apps[0].name }
+      const draft = vm.editForm
+      const target = vm.deleteTarget
+      openEditor.mockClear()
+
+      const response = Promise.withResolvers()
+      apiFetch.mockReturnValueOnce(response.promise)
+      const launch = vm.launchHostApp(vm.apps[0])
+      await vm.$nextTick()
+      const mutationButtons = ['apps.add_new', 'apps.edit', '_common.save', 'apps.delete'].map(label =>
+        page.findAll('button').find(button => button.text() === label)
+      )
+      mutationButtons.push(page.get('.app-card .btn-danger'))
+      expect(mutationButtons.every(button => button.element.disabled)).toBe(true)
+      expect(page.get('#app-search').element.disabled).toBe(false)
+      expect(page.get('.apps-toolbar button[aria-pressed]').element.disabled).toBe(false)
+
+      vm.newApp()
+      vm.editApp(0)
+      vm.showDeleteModal(0)
+      await Promise.all([vm.save(), vm.confirmDelete(), vm.useCover({})])
+      expect(vm.editForm).toBe(draft)
+      expect(vm.deleteTarget).toBe(target)
+      expect(openEditor).not.toHaveBeenCalled()
+      expect(apiFetch).toHaveBeenCalledExactlyOnceWith(`./api/apps/${appUuid}/launch`, { method: 'POST', redirect: 'error' })
+
+      response.resolve(launchResponse(200, 'launched'))
+      await launch
+      await flushPromises()
+      expect(mutationButtons.every(button => !button.element.disabled)).toBe(true)
+      expect(page.get('[role="status"]').text()).toBe('apps.host_launch_started R&D + 50%')
+    })
+  })
+
   describe('persistent application order', () => {
     const thirdAppUuid = 'd4444444-4444-4444-8444-444444444444'
     const catalog = [
@@ -611,6 +765,33 @@ describe('Apps page', () => {
       await reorder().trigger('click')
       expect(dialog().element.open).toBe(true)
     }
+
+    it('prevents overlapping host launches and keeps launch and ordering mutually exclusive', async () => {
+      await mountOrderPage()
+      const launchButtons = () => page.findAll('.app-card').map(launchButton)
+      await startReorder()
+      expect(launchButtons().every(button => button.element.disabled)).toBe(true)
+      await page.vm.launchHostApp(page.vm.apps[0])
+      expect(apiFetch).not.toHaveBeenCalled()
+      await button('_common.cancel', dialog()).trigger('click')
+
+      const response = Promise.withResolvers()
+      apiFetch.mockReturnValueOnce(response.promise)
+      const first = page.vm.launchHostApp(page.vm.apps[0])
+      await Promise.all([page.vm.launchHostApp(page.vm.apps[0]), page.vm.launchHostApp(page.vm.apps[1])])
+      expect(launchButtons().every(button => button.element.disabled)).toBe(true)
+      expect(launchButtons()[0].text()).toBe('apps.host_launch_pending')
+      expect(reorder().element.disabled).toBe(true)
+      page.vm.openOrderDialog()
+      expect(dialog().element.open).toBe(false)
+      expect(apiFetch).toHaveBeenCalledOnce()
+
+      response.resolve(launchResponse(200, 'launched'))
+      await first
+      await flushPromises()
+      expect(launchButtons().every(button => !button.element.disabled)).toBe(true)
+      expect(reorder().element.disabled).toBe(false)
+    })
 
     it('requires a successfully loaded multi-app catalog with a revision', async () => {
       await mountOrderPage({ apps: catalog.slice(0, 1) })
