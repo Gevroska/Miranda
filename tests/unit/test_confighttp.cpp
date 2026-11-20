@@ -2627,7 +2627,7 @@ TEST_F(AppCatalogApiTest, AuthenticatedHostLaunchReachesTheOwnerWithoutAClientSe
   const auto launch = client->request("POST", launch_path, "", request_headers);
   ASSERT_EQ(launch->status_code, "200 OK");
   EXPECT_EQ(nlohmann::json::parse(launch->content.string()).at("result"), "launched");
-  const auto lifetime = proc::proc.observe_lifetime(false);
+  const auto lifetime = proc::proc.published_snapshot()->lifetime;
   EXPECT_EQ(lifetime.app_uuid, requested_uuid);
   EXPECT_GT(lifetime.instance, 0U);
 
@@ -2636,7 +2636,7 @@ TEST_F(AppCatalogApiTest, AuthenticatedHostLaunchReachesTheOwnerWithoutAClientSe
   EXPECT_EQ(nlohmann::json::parse(repeat->content.string()).at("result"), "already_running");
   const auto conflict = client->request("POST", other_path, "", request_headers);
   EXPECT_EQ(conflict->status_code, "409 Conflict");
-  EXPECT_EQ(proc::proc.observe_lifetime(false).instance, lifetime.instance);
+  EXPECT_EQ(proc::proc.published_snapshot()->lifetime.instance, lifetime.instance);
   EXPECT_EQ(rtsp_stream::session_count(), 0);
   EXPECT_EQ(nvhttp::get_all_clients(), clients);
 
