@@ -1011,10 +1011,10 @@
             const result = await response.json();
             if (result?.status !== true || !Array.isArray(result.named_certs) || !result.named_certs.every(client =>
               client && typeof client.uuid === 'string' && client.uuid && typeof client.name === 'string' && typeof client.enabled === 'boolean' &&
-              Number.isInteger(client.permissions ?? 0) && (client.permissions ?? 0) >= 0 && (client.permissions ?? 0) <= knownDeviceRights && ((client.permissions ?? 0) & ~knownDeviceRights) === 0)) {
+              Number.isInteger(client.permissions) && client.permissions >= 0 && client.permissions <= knownDeviceRights && (client.permissions & ~knownDeviceRights) === 0)) {
               throw new Error('Invalid device readback');
             }
-            this.clients = result.named_certs.map(client => ({ ...client, permissions: client.permissions ?? 0, draftPermissions: client.permissions ?? 0 })).sort((a, b) => {
+            this.clients = result.named_certs.map(client => ({ ...client, draftPermissions: client.permissions })).sort((a, b) => {
               return (a.name.toLowerCase() > b.name.toLowerCase() || a.name === "" ? 1 : -1)
             });
             return true;

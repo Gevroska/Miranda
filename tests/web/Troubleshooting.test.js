@@ -468,6 +468,38 @@ describe('paired device rights', () => {
   })
 
   it.each([
+    ['missing permissions', {}, false],
+    ['null permissions', { permissions: null }, false],
+    ['explicit zero permissions', { permissions: 0 }, true],
+  ])('reconciles a lost revocation response with %s in the readback', async (_description, readback, revoked) => {
+    const clipboardRead = 0x00020000
+    const device = { uuid: 'paired-device', name: 'Paired device', enabled: true }
+    const wrapper = await mountTroubleshooting('windows', 'none', {}, [], null, [{ ...device, permissions: clipboardRead }])
+    const originalFetch = fetch
+    const mockFetch = vi.fn(async (url, options) => {
+      if (url === './api/clients/update') throw new TypeError('The response was lost')
+      if (url === './api/clients/list') {
+        return { ok: true, json: async () => ({ status: true, named_certs: [{ ...device, ...readback }] }) }
+      }
+      return originalFetch(url, options)
+    })
+    vi.stubGlobal('fetch', mockFetch)
+    const right = wrapper.get(`[data-device-right="${clipboardRead}"]`)
+    expect(right.element.checked).toBe(true)
+    await right.setValue(false)
+    const save = wrapper.get('fieldset button')
+    await save.trigger('click')
+    await flushPromises()
+
+    const update = mockFetch.mock.calls.find(([url]) => url === './api/clients/update')
+    expect(JSON.parse(update[1].body)).toEqual({ uuid: device.uuid, permissions: 0 })
+    expect(wrapper.vm.clients[0].permissions).toBe(revoked ? 0 : clipboardRead)
+    expect(wrapper.vm.clientUpdateError).toBe(revoked ? '' : 'troubleshooting.device_update_unknown')
+    expect(save.element.disabled).toBe(revoked)
+    wrapper.unmount()
+  })
+
+  it.each([
     ['HTTP failure', () => ({ ok: false, json: async () => ({ status: true, named_certs: [] }) })],
     ['rejected readback', () => ({ ok: true, json: async () => ({ status: false, named_certs: [] }) })],
     ['malformed readback', () => ({ ok: true, json: async () => ({ status: true, named_certs: [{}] }) })],
