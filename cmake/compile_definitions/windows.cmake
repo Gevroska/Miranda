@@ -73,6 +73,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_ram.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/display_wgc.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/audio.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/clipboard.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/clipboard.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/utf_utils.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/sudovda.cpp"
@@ -116,4 +118,5 @@ list(PREPEND PLATFORM_LIBRARIES
         uuid
         ws2_32
         wsock32
+        wtsapi32
 )
