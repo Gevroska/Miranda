@@ -50,6 +50,8 @@
 namespace fs = std::filesystem;
 
 static_assert(std::is_same_v<decltype(&nvhttp::pin), bool (*)(std::string_view, const std::string &, std::string)>);
+static_assert(permissions::clipboard_write == 0x00010000U);
+static_assert(permissions::clipboard_read == 0x00020000U);
 
 /**
  * @brief Isolate paired-client authorization tests from the user's Sunshine state.
@@ -356,7 +358,7 @@ TEST_F(ClientAuthorizationTest, IdlessPairingMigrationValidatesEnableFlagsAndGra
   }
 
   device.erase("enabled");
-  for (const auto grant : {"{}", "65536"}) {
+  for (const auto grant : {"{}", "262144"}) {
     SCOPED_TRACE(grant);
     device["permissions"] = nlohmann::ordered_json::parse(grant);
     expect_refused();
@@ -704,7 +706,7 @@ TEST_F(ClientAuthorizationTest, EveryPairingStartsWithZeroGrantsAndActionInclusi
     const auto client = nvhttp::current_client(uuid, credentials.x509);
     ASSERT_TRUE(client);
     EXPECT_EQ(client->permissions, 0U);
-    for (const auto right : {permissions::list, permissions::view, permissions::launch, permissions::keyboard, permissions::mouse, permissions::controller, permissions::pen, permissions::touch}) {
+    for (const auto right : {permissions::list, permissions::view, permissions::launch, permissions::keyboard, permissions::mouse, permissions::controller, permissions::pen, permissions::touch, permissions::clipboard_write, permissions::clipboard_read}) {
       bool dispatched = false;
       EXPECT_FALSE(rtsp_stream::authorize_operation(uuid, credentials.x509, right, [&]() {
         dispatched = true;
@@ -750,7 +752,7 @@ TEST_F(ClientAuthorizationTest, CurrentActionAuthorityAppliesInclusionWithoutGra
   const auto uuid = nvhttp::test_support::add_client("explicit grants", credentials.x509, true);
   for (const auto grant : {permissions::list, permissions::view, permissions::launch}) {
     ASSERT_TRUE(nvhttp::update_client(uuid, std::nullopt, grant));
-    for (const auto action : {permissions::list, permissions::view, permissions::launch, permissions::inputs}) {
+    for (const auto action : {permissions::list, permissions::view, permissions::launch, permissions::inputs, permissions::clipboard_write, permissions::clipboard_read}) {
       bool effect = false;
       const bool expected = action == permissions::list || (action == permissions::view && grant != permissions::list) || (action == permissions::launch && grant == permissions::launch);
       EXPECT_EQ(rtsp_stream::authorize_operation(uuid, credentials.x509, action, [&]() {
@@ -762,10 +764,28 @@ TEST_F(ClientAuthorizationTest, CurrentActionAuthorityAppliesInclusionWithoutGra
   }
 }
 
+TEST_F(ClientAuthorizationTest, ClipboardGrantsAllowOnlyTheirExplicitDirection) {
+  const auto credentials = test_utils::certificates::generate_ca_credentials();
+  const auto uuid = nvhttp::test_support::add_client("clipboard grants", credentials.x509, true);
+  ASSERT_FALSE(uuid.empty());
+  for (const auto grant : {permissions::clipboard_write, permissions::clipboard_read}) {
+    ASSERT_TRUE(nvhttp::update_client(uuid, std::nullopt, grant));
+    for (const auto action : {permissions::clipboard_write, permissions::clipboard_read, permissions::list, permissions::view, permissions::launch, permissions::inputs}) {
+      SCOPED_TRACE(::testing::Message() << "grant=" << grant << " action=" << action);
+      bool dispatched = false;
+      EXPECT_EQ(rtsp_stream::authorize_operation(uuid, credentials.x509, action, [&]() {
+                  dispatched = true;
+                }),
+                grant == action);
+      EXPECT_EQ(dispatched, grant == action);
+    }
+  }
+}
+
 TEST_F(ClientAuthorizationTest, MissingMalformedAndUnsupportedPersistedMasksRequireExplicitGrants) {
   const auto credentials = test_utils::certificates::generate_ca_credentials();
   const auto uuid = nvhttp::test_support::add_client("legacy", credentials.x509, true);
-  for (const auto value : {"missing", "", "-1", "+256", "256x", "1.5", " 256", "4294967296", "65536", "1"}) {
+  for (const auto value : {"missing", "", "-1", "+256", "256x", "1.5", " 256", "4294967296", "262144", "1"}) {
     ASSERT_TRUE(http::update_state_file(config::nvhttp.file_state, [&](auto &tree) {
       for (auto &[key, node] : tree.get_child("root.named_devices")) {
         if (std::string_view(value) == "missing") {
@@ -781,7 +801,7 @@ TEST_F(ClientAuthorizationTest, MissingMalformedAndUnsupportedPersistedMasksRequ
     ASSERT_TRUE(client);
     EXPECT_EQ(client->permissions, 0U) << value;
   }
-  EXPECT_FALSE(nvhttp::update_client(uuid, std::nullopt, 0x00010000U));
+  EXPECT_FALSE(nvhttp::update_client(uuid, std::nullopt, 0x00040000U));
   EXPECT_FALSE(nvhttp::update_client(uuid, std::nullopt, 1U));
   EXPECT_FALSE(nvhttp::update_client(uuid, std::nullopt, std::nullopt));
   EXPECT_TRUE(nvhttp::update_client(uuid, std::nullopt, permissions::supported));

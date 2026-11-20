@@ -19,10 +19,12 @@ namespace permissions {
   constexpr mask_t mouse = 0x00000800;  ///< Mouse movement, buttons and scrolling.
   constexpr mask_t keyboard = 0x00001000;  ///< Keyboard and Unicode input.
   constexpr mask_t inputs = controller | touch | pen | mouse | keyboard;  ///< Implemented input categories.
+  constexpr mask_t clipboard_write = 0x00010000;  ///< Send text to the Windows host clipboard.
+  constexpr mask_t clipboard_read = 0x00020000;  ///< Read text from the Windows host clipboard.
   constexpr mask_t list = 0x01000000;  ///< Application list and artwork.
   constexpr mask_t view = 0x02000000;  ///< Join an existing application stream.
   constexpr mask_t launch = 0x04000000;  ///< Start applications and explicitly stop all viewers.
-  constexpr mask_t supported = inputs | list | view | launch;  ///< Only rights implemented by this host.
+  constexpr mask_t supported = inputs | clipboard_write | clipboard_read | list | view | launch;  ///< Known grants preserved across platforms.
 
   /**
    * @brief Check that a grant contains no reserved or unimplemented rights.

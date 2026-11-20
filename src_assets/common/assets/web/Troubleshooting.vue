@@ -476,7 +476,7 @@
           <fieldset class="mt-3" :disabled="clientUpdatePending === client.uuid">
             <legend class="fs-6">{{ $t('troubleshooting.device_permissions') }}</legend>
             <div class="d-flex flex-wrap gap-3">
-              <label v-for="right in deviceRights" :key="right.bit" class="form-check">
+              <label v-for="right in visibleDeviceRights" :key="right.bit" class="form-check">
                 <input type="checkbox" class="form-check-input"
                        :data-device-right="right.bit"
                        :checked="(client.draftPermissions & right.bit) !== 0"
@@ -577,6 +577,20 @@
     } from '@lucide/vue'
 
     const permissionOrder = ['screen_recording', 'input', 'notifications', 'microphone', 'system_audio', 'local_network'];
+    const deviceRights = [
+      { name: 'list', bit: 0x01000000 },
+      { name: 'view', bit: 0x02000000 },
+      { name: 'launch', bit: 0x04000000 },
+      { name: 'controller', bit: 0x00000100 },
+      { name: 'touch', bit: 0x00000200 },
+      { name: 'pen', bit: 0x00000400 },
+      { name: 'mouse', bit: 0x00000800 },
+      { name: 'keyboard', bit: 0x00001000 },
+      { name: 'clipboard_write', bit: 0x00010000, windowsOnly: true },
+      { name: 'clipboard_read', bit: 0x00020000, windowsOnly: true },
+    ];
+    // Read and preserve all stored grants while the host platform is unknown and on non-Windows hosts.
+    const knownDeviceRights = deviceRights.reduce((mask, right) => mask | right.bit, 0);
 
     export default {
       components: {
@@ -610,16 +624,6 @@
           clients: [],
           clientUpdatePending: null,
           clientUpdateError: '',
-          deviceRights: [
-            { name: 'list', bit: 0x01000000 },
-            { name: 'view', bit: 0x02000000 },
-            { name: 'launch', bit: 0x04000000 },
-            { name: 'controller', bit: 0x00000100 },
-            { name: 'touch', bit: 0x00000200 },
-            { name: 'pen', bit: 0x00000400 },
-            { name: 'mouse', bit: 0x00000800 },
-            { name: 'keyboard', bit: 0x00001000 },
-          ],
           closeAppPressed: false,
           closeAppStatus: null,
           ddResetPressed: false,
@@ -682,6 +686,10 @@
         };
       },
       computed: {
+        visibleDeviceRights() {
+          return deviceRights.filter(right => !right.windowsOnly || this.platform === 'windows');
+        },
+
         /** Keep known permissions in troubleshooting order on every platform. */
         orderedPermissions() {
           return this.permissions.slice().sort((left, right) => {
@@ -1001,10 +1009,9 @@
             const response = await fetch('./api/clients/list');
             if (!response.ok) throw new Error('Device readback failed');
             const result = await response.json();
-            const supported = this.deviceRights.reduce((mask, right) => mask | right.bit, 0);
             if (result?.status !== true || !Array.isArray(result.named_certs) || !result.named_certs.every(client =>
               client && typeof client.uuid === 'string' && client.uuid && typeof client.name === 'string' && typeof client.enabled === 'boolean' &&
-              Number.isInteger(client.permissions ?? 0) && (client.permissions ?? 0) >= 0 && (client.permissions ?? 0) <= supported && ((client.permissions ?? 0) & ~supported) === 0)) {
+              Number.isInteger(client.permissions ?? 0) && (client.permissions ?? 0) >= 0 && (client.permissions ?? 0) <= knownDeviceRights && ((client.permissions ?? 0) & ~knownDeviceRights) === 0)) {
               throw new Error('Invalid device readback');
             }
             this.clients = result.named_certs.map(client => ({ ...client, permissions: client.permissions ?? 0, draftPermissions: client.permissions ?? 0 })).sort((a, b) => {

@@ -677,6 +677,8 @@
     "device_right_pen": "Pen",
     "device_right_mouse": "Mouse",
     "device_right_keyboard": "Keyboard and text",
+    "device_right_clipboard_write": "Send clipboard text to host",
+    "device_right_clipboard_read": "Read clipboard text from host",
     "device_update_error": "The device update was not saved. Previous authorization remains in effect. Refresh and try again.",
     "device_update_unknown": "Could not confirm the device's current authorization. Refresh this page before trying again.",
     "permissions_title": "Permissions",

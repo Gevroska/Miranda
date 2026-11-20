@@ -46,6 +46,8 @@
 #endif
 
 namespace confighttp {
+  void getClients(const resp_https_t &response, const req_https_t &request);
+
   /**
    * @brief Production device-administration route exercised by the existing HTTPS fixture.
    * @param response Response object.
@@ -210,6 +212,7 @@ protected:
     server->config.timeout_request = 5;
     server->config.timeout_content = 300;
 
+    server->resource["^/client-list-test$"]["GET"] = confighttp::getClients;
     server->resource["^/client-update-test$"]["POST"] = confighttp::updateClient;
     configure_app_routes();
     confighttp::configure_pairing_invitation_routes(*server);
@@ -2355,8 +2358,30 @@ TEST_F(DevicePermissionApiTest, GrantWithoutEnabledCannotReenableDisabledDevice)
   EXPECT_EQ(devices[0]["permissions"], permissions::view | permissions::mouse);
 }
 
+TEST_F(DevicePermissionApiTest, ClipboardGrantsRoundTripWithExistingRightsAfterReload) {
+  const auto full_grant = permissions::inputs | permissions::list | permissions::view | permissions::launch | permissions::clipboard_write | permissions::clipboard_read;
+  SimpleWeb::CaseInsensitiveMultimap headers {{"Authorization", create_auth_header("testuser", "testpass")}};
+  for (const auto grant : {permissions::clipboard_write, permissions::clipboard_read, full_grant, 0U}) {
+    SCOPED_TRACE(grant);
+    const auto response = update({{"uuid", uuid}, {"permissions", grant}});
+    ASSERT_EQ(response->status_code, "200 OK");
+    ASSERT_EQ(nlohmann::json::parse(response->content.string()).at("status"), true);
+
+    nvhttp::test_support::reset_client_state();
+    nvhttp::test_support::reload_client_state();
+    const auto listing = client->request("GET", "/client-list-test", "", headers);
+    ASSERT_EQ(listing->status_code, "200 OK");
+    const auto result = nlohmann::json::parse(listing->content.string());
+    ASSERT_EQ(result.at("status"), true);
+    const auto &devices = result.at("named_certs");
+    ASSERT_EQ(devices.size(), 1U);
+    EXPECT_EQ(devices.at(0).at("uuid"), uuid);
+    EXPECT_EQ(devices.at(0).at("permissions"), grant);
+  }
+}
+
 TEST_F(DevicePermissionApiTest, MalformedAndUnimplementedMasksAreRejectedWithoutChangingGrants) {
-  const std::array<nlohmann::json, 8> invalid {true, "16777216", -1, 1.5, nullptr, 1U, 0x10000U, std::numeric_limits<std::uint64_t>::max()};
+  const std::array<nlohmann::json, 8> invalid {true, "16777216", -1, 1.5, nullptr, 1U, 0x00040000U, std::numeric_limits<std::uint64_t>::max()};
   for (const auto &mask : invalid) {
     const auto response = update({{"uuid", uuid}, {"permissions", mask}});
     EXPECT_EQ(response->status_code, "400 Bad Request");
