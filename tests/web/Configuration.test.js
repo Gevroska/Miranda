@@ -236,9 +236,13 @@ describe('gamepad input configuration', () => {
     const windows = mountInputs('windows', 'virtualhid', 'ds5')
     await windows.get('#gamepad_driver').setValue('nonary')
 
-    expect(windows.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual(['auto', 'xseries', 'switch'])
-    expect(windows.get('#gamepad').element.value).toBe('auto')
-    expect(windows.find('#motion_as_ds4').exists()).toBe(false)
+    expect(windows.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual([
+      'auto', 'xseries', 'ds4', 'ds5', 'switch',
+    ])
+    expect(windows.get('#gamepad').element.value).toBe('ds5')
+    expect(windows.find('#virtualhid_randomize_mac').exists()).toBe(false)
+    await windows.get('#gamepad').setValue('auto')
+    expect(windows.find('#motion_as_ds4').exists()).toBe(true)
 
     const macos = mountInputs('macos')
     expect(macos.get('#gamepad_driver').find('option[value="nonary"]').exists()).toBe(false)

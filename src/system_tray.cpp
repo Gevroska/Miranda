@@ -504,7 +504,7 @@ namespace system_tray {
     if (config::input.controller && config::input.gamepad_driver.empty()) {
       tray.notification_title = "Choose a Gamepad Backend";
       tray.notification_text =
-        "Choose a gamepad backend in Input settings. Nonary supports Xbox Series and Switch Pro with its driver installed.";
+        "Choose a gamepad backend in Input settings. Nonary supports Xbox Series, Switch Pro and PlayStation profiles with its driver installed.";
       tray.notification_icon = tray.allIconPaths[4];
       tray.notification_cb = []() {
         launch_ui("/config#gamepad_driver");
