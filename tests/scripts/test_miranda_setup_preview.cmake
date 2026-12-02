@@ -102,6 +102,33 @@ function(invoke name expected_code expected_status expected_coverage)
     message(STATUS "${name} passed")
 endfunction()
 
+function(invoke_apply name expected_code expected_status)
+    execute_process(
+        COMMAND "${SETUP_EXECUTABLE}" migration-apply ${ARGN}
+        WORKING_DIRECTORY "${CWD}"
+        RESULT_VARIABLE code
+        OUTPUT_VARIABLE response
+        ERROR_VARIABLE errors
+        ENCODING UTF-8
+        TIMEOUT 20
+    )
+    if(NOT "${code}" STREQUAL "${expected_code}" OR NOT "${errors}" STREQUAL "")
+        message(FATAL_ERROR "${name} returned an unexpected exit status or stderr.")
+    endif()
+    string(JSON operation GET "${response}" operation)
+    string(JSON status GET "${response}" status)
+    if(NOT operation STREQUAL "migration-apply" OR NOT status STREQUAL expected_status)
+        message(FATAL_ERROR "${name} returned an unexpected publication envelope.")
+    endif()
+    foreach(secret IN ITEMS "REDACTED_" "${FIXTURE}" "réglages" "🎮")
+        string(FIND "${response}" "${secret}" occurrence)
+        if(NOT occurrence EQUAL -1)
+            message(FATAL_ERROR "${name} exposed protected content.")
+        endif()
+    endforeach()
+    message(STATUS "${name} passed")
+endfunction()
+
 # Check that a diagnostic has the expected code and label policy. A fourth argument requires a blocker.
 function(require_diagnostic expected_document expected_code expected_field)
     string(JSON count LENGTH "${report}" diagnostics)
@@ -155,6 +182,39 @@ string(JSON apps_digest GET "${report}" candidate_sha256)
 if(settings_digest STREQUAL approved_digest OR apps_digest STREQUAL approved_digest OR
    settings_digest STREQUAL apps_digest)
     message(FATAL_ERROR "Changed candidate content reused a previous identity.")
+endif()
+
+set(IMPORT_DESTINATION "${FIXTURE}/approved configuration")
+set(IMPORT_BLOCKED "${FIXTURE}/unchanged destination")
+invoke_apply(apply-changed-candidate 4 candidate_changed
+    --format apollo --settings "${CHANGED_SETTINGS}" --apps "${APPS}"
+    --destination "${IMPORT_BLOCKED}" --candidate "${approved_digest}")
+if(EXISTS "${IMPORT_BLOCKED}")
+    message(FATAL_ERROR "The changed candidate created a destination.")
+endif()
+invoke_apply(apply-invalid-candidate 2 invalid_arguments
+    --format apollo --settings "${SETTINGS}" --apps "${APPS}"
+    --destination "${IMPORT_BLOCKED}" --candidate "REDACTED_INVALID_DIGEST")
+invoke_apply(apply-approved-candidate 0 applied
+    --format apollo --settings "${SETTINGS}" --apps "${APPS}"
+    --destination "${IMPORT_DESTINATION}" --candidate "${approved_digest}")
+file(READ "${IMPORT_DESTINATION}/sunshine.conf" imported_settings)
+file(READ "${IMPORT_DESTINATION}/apps.json" imported_apps)
+string(JSON imported_app_first GET "${imported_apps}" apps 0 name)
+if(NOT imported_settings MATCHES "keyboard[ \t]*=[ \t]*false" OR
+   NOT imported_app_first STREQUAL "REDACTED_APP_NAME")
+    message(FATAL_ERROR "The approved settings and applications were not published together.")
+endif()
+file(SHA256 "${IMPORT_DESTINATION}/sunshine.conf" published_settings)
+file(SHA256 "${IMPORT_DESTINATION}/apps.json" published_apps)
+invoke_apply(apply-refuses-existing 5 destination_exists
+    --format apollo --settings "${SETTINGS}" --apps "${APPS}"
+    --destination "${IMPORT_DESTINATION}" --candidate "${approved_digest}")
+file(SHA256 "${IMPORT_DESTINATION}/sunshine.conf" observed_settings)
+file(SHA256 "${IMPORT_DESTINATION}/apps.json" observed_apps)
+file(GLOB import_staging "${FIXTURE}/.miranda-import-*")
+if(NOT published_settings STREQUAL observed_settings OR NOT published_apps STREQUAL observed_apps OR import_staging)
+    message(FATAL_ERROR "A completed or refused publication changed the destination unexpectedly.")
 endif()
 
 cmake_path(NATIVE_PATH SETTINGS native_settings)

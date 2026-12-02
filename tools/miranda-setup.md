@@ -1,4 +1,4 @@
-# Miranda setup preview
+# Miranda setup migration
 
 `miranda-setup.exe` is a Windows installer helper. Its `migration-preview` command reads selected predecessor files using the caller's existing permissions.
 
@@ -25,3 +25,25 @@ Diagnostics contain a `document`, a stable `code`, an optional one-based source 
 
 Build the executable with `cmake --build <build-directory> --target miranda-setup`. Run the process regressions with `cmake --build <build-directory> --target test-miranda-setup-preview`.
 Windows CI passes its configured Python interpreter to the same test script to exercise the subprocess with an unwritable stdout handle.
+
+## Apply a preview
+
+Pass the complete preview's `candidate_sha256` as `--candidate` along with the same format and both source files. Supply the intended new configuration directory as `--destination`. Its parent must already exist on a fixed local NTFS volume and be under the caller's control.
+
+```powershell
+miranda-setup.exe migration-apply --format sunshine --settings 'C:\Imports\sunshine.conf' --apps 'C:\Imports\apps.json' --destination 'C:\Miranda\config' --candidate $approvedDigest
+```
+
+The helper converts the selected inputs again and verifies the approved identity before staging files. It publishes the two files together into a new directory and preserves the source and any existing configuration.
+
+| Exit code | Status |
+| --- | --- |
+| 0 | `applied` |
+| 2 | `invalid_arguments` |
+| 3 | `source_rejected` |
+| 4 | `candidate_changed` |
+| 5 | `destination_exists` or `unsupported_storage` |
+| 6 | `stage_changed`, `publication_failed` or `reconciliation_required` |
+| 70 | `internal_error` |
+
+Inspect the destination after an output failure or an interruption before trying again. An installer transaction that needs later compensation uses the native live rollback API.
