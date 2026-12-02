@@ -801,6 +801,45 @@ namespace {
     EXPECT_TRUE(launches.empty());
   }
 
+  TEST_F(HttpsClientIdentityTest, DeferredPairingOverTlsRetainsContentLength) {
+    constexpr auto device_name = "DeferredTlsPairingFixture";
+    start_server(true, true);
+    auto installed = std::make_shared<std::promise<void>>();
+    auto ready = installed->get_future();
+    auto cancelled = std::make_shared<std::promise<bool>>();
+    auto outcome = cancelled->get_future();
+    boost::asio::post(*server->io_service, [listener = server.get(), installed, cancelled, device_name]() {
+      auto &pair = listener->resource["^/pair$"]["GET"];
+      pair = [handler = std::move(pair), cancelled, device_name](auto response, auto request) {
+        const bool pin_stdin = config::sunshine.flags[config::flag::PIN_STDIN];
+        const auto restore = util::fail_guard([&]() {
+          config::sunshine.flags[config::flag::PIN_STDIN] = pin_stdin;
+        });
+        config::sunshine.flags[config::flag::PIN_STDIN] = false;
+        handler(std::move(response), std::move(request));
+        const auto pending = nvhttp::get_pending_pairings();
+        const auto match = std::ranges::find(pending, device_name, &nvhttp::pending_pairing_t::name);
+        cancelled->set_value(match != pending.end() && nvhttp::cancel_pairing(match->id));
+      };
+      installed->set_value();
+    });
+    ASSERT_EQ(ready.wait_for(2s), std::future_status::ready);
+    const auto client = connect_client(&credentials_a);
+    const auto certificate = util::hex_vec(std::string_view {credentials_b.x509}, true);
+    const auto target = std::string {"/pair?phrase=getservercert&uniqueid=deferred-tls-pairing&salt=00112233445566778899aabbccddeeff&devicename="}
+                          .append(device_name)
+                          .append("&clientcert=")
+                          .append(certificate);
+    send(*client, "GET " + target + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    ASSERT_EQ(outcome.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(outcome.get());
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    const auto body = read_response(*client, "200 OK", &headers);
+    EXPECT_TRUE(body.contains("Pairing request cancelled by operator"));
+    ASSERT_EQ(headers.count("Content-Length"), 1U);
+    EXPECT_EQ(headers.find("Content-Length")->second, std::to_string(body.size()));
+  }
+
   TEST_F(HttpsClientIdentityTest, UnknownCertificateWithoutARequestClosesAtTheDeadline) {
     start_server(true, false, 1);
     const auto unknown = crypto::gen_creds("Sunshine HTTPS idle unknown client", 2048);

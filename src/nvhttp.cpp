@@ -1361,8 +1361,8 @@ namespace nvhttp {
       response.left()->close_connection_after_response = true;
       response.left()->write(data.str());
     } else if (response.has_right() && response.right()) {
-      response.right()->close_connection_after_response = true;
       response.right()->write(data.str());
+      response.right()->close_connection_after_response = true;
     } else {
       return false;
     }
