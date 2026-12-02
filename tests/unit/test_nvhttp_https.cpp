@@ -1009,6 +1009,21 @@ namespace {
     EXPECT_EQ(writes, 2U);
   }
 
+  TEST_F(ClipboardHttpsTest, ViewerWithSameUuidAndDifferentCertificateCannotLendClipboardAccess) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
+    const auto other_identity = nvhttp::current_client(uuid_b, credentials_b.x509);
+    ASSERT_TRUE(other_identity);
+    viewer_a = rtsp_stream::test_support::start_clipboard_stream(uuid_a, other_identity->cert);
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    post(*a, marker);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(reads, 0U);
+    EXPECT_EQ(write_attempts, 0U);
+  }
+
   TEST_F(ClipboardHttpsTest, ExplicitProtocolErrorsStayOutOfTheClipboard) {
     ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
     start_viewer_a();
