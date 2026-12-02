@@ -1064,6 +1064,7 @@ TEST_F(ConfigHttpTest, DisplayRecoveryStatusKeepsAuthenticatedAdministrationAvai
   });
   const auto unauthorized = client->request("GET", "/api/display-recovery-status");
   EXPECT_EQ(unauthorized->status_code, "401 Unauthorized");
+  assert_uncached(unauthorized);
   EXPECT_FALSE(unauthorized->content.string().contains("foreign_journal"));
 
   SimpleWeb::CaseInsensitiveMultimap headers {{"Authorization", create_auth_header("testuser", "testpass")}};
@@ -1072,6 +1073,23 @@ TEST_F(ConfigHttpTest, DisplayRecoveryStatusKeepsAuthenticatedAdministrationAvai
   assert_uncached(response);
   const auto body = nlohmann::json::parse(response->content.string());
   EXPECT_EQ(body, (nlohmann::json {{"status", true}, {"state", "foreign_journal"}, {"launch_allowed", false}}));
+}
+
+TEST_F(ConfigHttpTest, DisplayRecoveryStatusDisablesCachingForSetupRedirectAndDeniedOrigin) {
+  const auto origin = http::origin_web_ui_allowed;
+  const auto username = std::exchange(config::sunshine.username, {});
+  const auto restore = util::fail_guard([&] {
+    http::origin_web_ui_allowed = origin;
+    config::sunshine.username = username;
+  });
+  const auto redirect = client->request("GET", "/api/display-recovery-status");
+  EXPECT_EQ(redirect->status_code, "307 Temporary Redirect");
+  assert_uncached(redirect);
+
+  http::origin_web_ui_allowed = static_cast<net::net_e>(net::PC - 1);
+  const auto forbidden = client->request("GET", "/api/display-recovery-status");
+  EXPECT_EQ(forbidden->status_code, "403 Forbidden");
+  assert_uncached(forbidden);
 }
 #endif
 

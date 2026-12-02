@@ -4,7 +4,12 @@
  */
 // standard includes
 #include <array>
+#include <optional>
 #include <stddef.h>  // workaround for type_t error in miniupnpc 2.3.3, see https://github.com/miniupnp/miniupnp/commit/e263ab6f56c382e10fed31347ec68095d691a0e8
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 // lib includes
 #include <miniupnpc/miniupnpc.h>
@@ -21,10 +26,58 @@
 #include "stream.h"
 #include "upnp.h"
 #include "utility.h"
+#include "uuid.h"
 
 using namespace std::literals;
 
 namespace upnp {
+
+  namespace {
+    constexpr int no_mapping = 714;
+
+    struct mapping_request_t {
+      int offset;
+      std::string_view protocol;
+      std::string_view description;
+    };
+
+    std::vector<mapping_request_t> select_mappings(exposure_e exposure, bool upnp_enabled, bool wan_administration) {
+      std::vector<mapping_request_t> requests;
+      if (!upnp_enabled) {
+        return requests;
+      }
+      if (exposure == exposure_e::normal) {
+        requests.assign({
+          {rtsp_stream::RTSP_SETUP_PORT, "TCP", "Sunshine - RTSP"},
+          {stream::VIDEO_STREAM_PORT, "UDP", "Sunshine - Video"},
+          {stream::AUDIO_STREAM_PORT, "UDP", "Sunshine - Audio"},
+          {stream::CONTROL_PORT, "UDP", "Sunshine - Control"},
+          {nvhttp::PORT_HTTP, "TCP", "Sunshine - Client HTTP"},
+          {nvhttp::PORT_HTTPS, "TCP", "Sunshine - Client HTTPS"},
+        });
+      }
+      if (wan_administration) {
+        requests.push_back({confighttp::PORT_HTTPS, "TCP", "Sunshine - Web UI"});
+      }
+      return requests;
+    }
+
+    bool uses_legacy_router_actions(exposure_e exposure) {
+      return exposure == exposure_e::normal;
+    }
+
+    bool may_write_administration_lease(int lookup_status, bool previously_added_on_gateway, bool exact_entry_match) {
+      return lookup_status == no_mapping || (lookup_status == UPNPCOMMAND_SUCCESS && previously_added_on_gateway && exact_entry_match);
+    }
+
+    struct administration_gateway_t {
+      std::string control_url;
+      std::string service_type;
+      std::string lan_address;
+
+      bool operator==(const administration_gateway_t &) const = default;
+    };
+  }  // namespace
 
   /**
    * @brief UPnP port mapping description and lease state.
@@ -93,27 +146,15 @@ namespace upnp {
    */
   class deinit_t: public platf::deinit_t {
   public:
-    deinit_t() {
-      auto rtsp = std::to_string(net::map_port(rtsp_stream::RTSP_SETUP_PORT));
-      auto video = std::to_string(net::map_port(stream::VIDEO_STREAM_PORT));
-      auto audio = std::to_string(net::map_port(stream::AUDIO_STREAM_PORT));
-      auto control = std::to_string(net::map_port(stream::CONTROL_PORT));
-      auto gs_http = std::to_string(net::map_port(nvhttp::PORT_HTTP));
-      auto gs_https = std::to_string(net::map_port(nvhttp::PORT_HTTPS));
-      auto wm_http = std::to_string(net::map_port(confighttp::PORT_HTTPS));
-
-      mappings.assign({
-        {{rtsp, rtsp, "TCP"s}, "Sunshine - RTSP"s},
-        {{video, video, "UDP"s}, "Sunshine - Video"s},
-        {{audio, audio, "UDP"s}, "Sunshine - Audio"s},
-        {{control, control, "UDP"s}, "Sunshine - Control"s},
-        {{gs_http, gs_http, "TCP"s}, "Sunshine - Client HTTP"s},
-        {{gs_https, gs_https, "TCP"s}, "Sunshine - Client HTTPS"s},
-      });
-
-      // Only map port for the Web Manager if it is configured to accept connection from WAN
-      if (net::from_enum_string(config::nvhttp.origin_web_ui_allowed) > net::LAN) {
-        mappings.emplace_back(mapping_t {{wm_http, wm_http, "TCP"s}, "Sunshine - Web UI"s});
+    deinit_t(exposure_e exposure, const std::vector<mapping_request_t> &requests):
+        exposure {exposure} {
+      for (const auto &request : requests) {
+        const auto port = std::to_string(net::map_port(request.offset));
+        std::string description {request.description};
+        if (!uses_legacy_router_actions(exposure)) {
+          description += " " + uuid_util::uuid_t::generate().string();
+        }
+        mappings.emplace_back(mapping_t {{port, port, std::string {request.protocol}}, std::move(description)});
       }
 
       // Start the mapping thread
@@ -203,11 +244,11 @@ namespace upnp {
      * @return `true` on success.
      */
     bool map_upnp_port(const IGDdatas &data, const urls_t &urls, const std::string &lan_addr, const mapping_t &mapping) {
-      std::array<char, 16> intClient;
-      std::array<char, 6> intPort;
-      std::array<char, 80> desc;
-      std::array<char, 4> enabled;
-      std::array<char, 16> leaseDuration;
+      std::array<char, 16> intClient {};
+      std::array<char, 6> intPort {};
+      std::array<char, 80> desc {};
+      std::array<char, 4> enabled {};
+      std::array<char, 16> leaseDuration {};
       bool indefinite = false;
 
       // First check if this port is already mapped successfully
@@ -226,7 +267,16 @@ namespace upnp {
         enabled.data(),
         leaseDuration.data()
       );
-      if (err == 714) {  // NoSuchEntryInArray
+      std::optional<administration_gateway_t> administration_gateway;
+      if (!uses_legacy_router_actions(exposure)) {
+        administration_gateway.emplace(administration_gateway_t {urls->controlURL, data.first.servicetype, lan_addr});
+        const bool same_entry = std::string_view {intClient.data()} == lan_addr &&
+                                std::string_view {intPort.data()} == mapping.port.lan &&
+                                std::string_view {desc.data()} == mapping.description;
+        if (!may_write_administration_lease(err, registered_administration_gateway == administration_gateway, same_entry)) {
+          return false;
+        }
+      } else if (err == no_mapping) {
         BOOST_LOG(debug) << "Mapping entry not found for "sv << mapping.port.wan;
       } else if (err == UPNPCOMMAND_SUCCESS) {
         // Some routers change the description, so we can't check that here
@@ -280,7 +330,7 @@ namespace upnp {
         mapping_period.c_str()
       );
 
-      if (err != UPNPCOMMAND_SUCCESS && !indefinite) {
+      if (err != UPNPCOMMAND_SUCCESS && !indefinite && uses_legacy_router_actions(exposure)) {
         // This may be an old/broken IGD that doesn't like non-static mappings.
         BOOST_LOG(debug) << "Trying static mapping after failure: "sv << err;
         err = UPNP_AddPortMapping(
@@ -301,6 +351,9 @@ namespace upnp {
         return false;
       }
 
+      if (administration_gateway) {
+        registered_administration_gateway = std::move(administration_gateway);
+      }
       BOOST_LOG(debug) << "Successfully mapped "sv << mapping.port.proto << ' ' << mapping.port.lan;
       return true;
     }
@@ -320,7 +373,7 @@ namespace upnp {
           nullptr
         );
 
-        if (status && status != 714) {  // NoSuchEntryInArray
+        if (status && status != no_mapping) {
           BOOST_LOG(warning) << "Failed to unmap "sv << it->port.proto << ' ' << it->port.lan << ": "sv << status;
         } else {
           BOOST_LOG(debug) << "Successfully unmapped "sv << it->port.proto << ' ' << it->port.lan;
@@ -377,7 +430,7 @@ namespace upnp {
         }
 
         // If we are listening on IPv6 and the IGD has an IPv6 firewall enabled, try to create IPv6 firewall pinholes
-        if (address_family == net::af_e::BOTH) {
+        if (uses_legacy_router_actions(exposure) && address_family == net::af_e::BOTH) {
           if (create_ipv6_pinholes() && !mapped) {
             // Only log the first time through
             BOOST_LOG(info) << "Successfully opened IPv6 pinholes on the IGD"sv;
@@ -388,13 +441,16 @@ namespace upnp {
         mapped_urls = std::move(urls);
       } while (!shutdown_event->view(REFRESH_INTERVAL));
 
-      if (mapped) {
+      // The scoped administration lease expires. The router API has no compare-and-delete.
+      if (mapped && uses_legacy_router_actions(exposure)) {
         // Unmap ports upon termination
         BOOST_LOG(info) << "Unmapping UPNP ports..."sv;
         unmap_all_upnp_ports(mapped_urls, data);
       }
     }
 
+    const exposure_e exposure;  ///< Fixed router scope for this runtime.
+    std::optional<administration_gateway_t> registered_administration_gateway;  ///< Gateway where this run added the scoped lease.
     std::vector<mapping_t> mappings;  ///< Port mappings Sunshine should keep registered with the gateway.
     std::jthread upnp_thread;  ///< Worker thread that refreshes mappings until shutdown.
   };
@@ -402,11 +458,28 @@ namespace upnp {
   /**
    * @brief Start UPnP port mapping and return its shutdown guard.
    */
-  std::unique_ptr<platf::deinit_t> start() {
-    if (!config::sunshine.flags[config::flag::UPNP]) {
+  std::unique_ptr<platf::deinit_t> start(exposure_e exposure) {
+    const auto requests = select_mappings(exposure, config::sunshine.flags[config::flag::UPNP], net::from_enum_string(config::nvhttp.origin_web_ui_allowed) == net::WAN);
+    if (requests.empty()) {
       return nullptr;
     }
 
-    return std::make_unique<deinit_t>();
+    return std::make_unique<deinit_t>(exposure, requests);
   }
+
+#ifdef SUNSHINE_TESTS
+  test::plan_t test::plan(exposure_e exposure, bool upnp_enabled, bool wan_administration) {
+    const auto requests = select_mappings(exposure, upnp_enabled, wan_administration);
+    const bool legacy_actions = !requests.empty() && uses_legacy_router_actions(exposure);
+    plan_t plan {{}, legacy_actions, legacy_actions};
+    for (const auto &request : requests) {
+      plan.ipv4_ports.emplace_back(request.offset, request.protocol);
+    }
+    return plan;
+  }
+
+  bool test::may_write_administration_lease(int lookup_status, bool previously_added_on_gateway, bool exact_entry_match) {
+    return upnp::may_write_administration_lease(lookup_status, previously_added_on_gateway, exact_entry_match);
+  }
+#endif
 }  // namespace upnp

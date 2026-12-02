@@ -453,7 +453,11 @@ int main(int argc, char *argv[]) {
   // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
   // This allows access to the UI to fix configuration problems or view the logs.
 
+#ifdef _WIN32
+  auto platf_deinit_guard = display_runtime_available ? platf::init() : platf::init_for_administration();
+#else
   auto platf_deinit_guard = platf::init();
+#endif
   if (!platf_deinit_guard) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
   }
@@ -496,13 +500,16 @@ int main(int argc, char *argv[]) {
   nvhttp::initialize_state();
 
   std::unique_ptr<platf::deinit_t> mDNS;
-  auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {
-    mDNS = platf::publish::start();
-  });
+  std::future<void> sync_mDNS;
+  if (display_runtime_available) {
+    sync_mDNS = std::async(std::launch::async, [&mDNS]() {
+      mDNS = platf::publish::start();
+    });
+  }
 
   std::unique_ptr<platf::deinit_t> upnp_unmap;
-  auto sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
-    upnp_unmap = upnp::start();
+  auto sync_upnp = std::async(std::launch::async, [&upnp_unmap, display_runtime_available]() {
+    upnp_unmap = upnp::start(display_runtime_available ? upnp::exposure_e::normal : upnp::exposure_e::administration_only);
   });
 
   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced

@@ -1769,7 +1769,7 @@ namespace confighttp {
 #ifdef _WIN32
   /** @brief Report the bounded startup decision to the authenticated administration client. */
   void getDisplayRecoveryStatus(const resp_https_t &response, const req_https_t &request) {
-    if (!authenticate(response, request)) {
+    if (!authenticate(response, request, true)) {
       return;
     }
     const auto startup = platf::source_startup::runtime_status();
