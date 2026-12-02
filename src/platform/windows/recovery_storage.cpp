@@ -568,7 +568,12 @@ namespace platf::recovery_storage {
       FILE_ATTRIBUTE_TAG_INFO tags {};
       FILE_STANDARD_INFO standard {};
       FILE_ID_INFO native_id {};
-      if (GetFileType(handle) != FILE_TYPE_DISK) {
+      SetLastError(ERROR_SUCCESS);
+      const auto type = GetFileType(handle);
+      if (type == FILE_TYPE_UNKNOWN && GetLastError() != ERROR_SUCCESS) {
+        return std::unexpected(error_e::unreadable);
+      }
+      if (type != FILE_TYPE_DISK) {
         return std::unexpected(error_e::unsafe);
       }
       if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &before, sizeof(before)) || !GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tags, sizeof(tags)) || !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) || !GetFileInformationByHandleEx(handle, FileIdInfo, &native_id, sizeof(native_id))) {
