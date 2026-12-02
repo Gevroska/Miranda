@@ -232,11 +232,11 @@ describe('gamepad input configuration', () => {
     expect(wrapper.get('#gamepad').element.value).toBe('auto')
   })
 
-  it('offers the available Nonary profile only for Windows', async () => {
+  it('offers the available Nonary profiles only for Windows', async () => {
     const windows = mountInputs('windows', 'virtualhid', 'ds5')
     await windows.get('#gamepad_driver').setValue('nonary')
 
-    expect(windows.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual(['auto', 'xseries'])
+    expect(windows.get('#gamepad').findAll('option').map(option => option.attributes('value'))).toEqual(['auto', 'xseries', 'switch'])
     expect(windows.get('#gamepad').element.value).toBe('auto')
     expect(windows.find('#motion_as_ds4').exists()).toBe(false)
 
