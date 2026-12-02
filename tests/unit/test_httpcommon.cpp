@@ -26,6 +26,7 @@
 // lib includes
 #include <boost/property_tree/json_parser.hpp>
 #include <curl/curl.h>
+#include <Simple-Web-Server/server_http.hpp>
 #ifdef _WIN32
   #include <aclapi.h>
   #include <sddl.h>
@@ -83,30 +84,56 @@ INSTANTIATE_TEST_SUITE_P(
   )
 );
 
-struct DownloadFileTest: BaseTest, testing::WithParamInterface<std::tuple<std::string, std::string>> {};
+struct DownloadFileTest: BaseTest, testing::WithParamInterface<std::tuple<std::string, std::string, std::string>> {};
 
 TEST_P(DownloadFileTest, Run) {
-  const auto &[url, filename] = GetParam();
-  const std::string test_dir = platf::appdata().string() + "/tests/";
-  std::string path = test_dir + filename;
-  ASSERT_TRUE(http::download_file(url, path, CURL_SSLVERSION_TLSv1_0));
-}
+  const auto &[target, filename, expected_body] = GetParam();
+  SimpleWeb::Server<SimpleWeb::HTTP> server;
+  server.io_service = std::make_shared<SimpleWeb::io_context>();
+  server.config.address = "127.0.0.1";
+  server.config.port = 0;
+  server.config.timeout_request = 5;
+  server.config.timeout_content = 5;
+  server.resource["^/hello$"]["GET"] = [](auto response, auto) {
+    response->write("hello!");
+  };
+  server.resource["^/redirect$"]["GET"] = [](auto response, auto) {
+    response->write(SimpleWeb::StatusCode::redirection_found, "redirect body", {{"Location", "/hello"}});
+  };
 
-#ifdef SUNSHINE_BUILD_FLATPAK
-// requires running `npm run serve` prior to running the tests
-constexpr const char *URL_1 = "http://0.0.0.0:3000/hello.txt";
-constexpr const char *URL_2 = "http://0.0.0.0:3000/hello-redirect.txt";
-#else
-constexpr const char *URL_1 = "https://httpbin.org/base64/aGVsbG8h";
-constexpr const char *URL_2 = "https://httpbin.org/redirect-to?url=/base64/aGVsbG8h";
-#endif
+  unsigned short port = 0;
+  server.start([&port](unsigned short assigned_port) {
+    port = assigned_port;
+  });
+  server.io_service->poll();
+  ASSERT_NE(port, 0);
+  std::jthread listener {[&server]() {
+    server.io_service->run();
+  }};
+  const auto stop = util::fail_guard([&server, &listener]() {
+    server.io_service->stop();
+    listener.join();
+  });
+  const auto path = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / filename;
+  const auto remove = util::fail_guard([&path]() {
+    std::error_code error;
+    std::filesystem::remove(path, error);
+  });
+  const auto url = "http://127.0.0.1:" + std::to_string(port) + target;
+  ASSERT_TRUE(http::download_file(url, path.string(), CURL_SSLVERSION_TLSv1_0));
+  std::ifstream download {path, std::ios::binary};
+  ASSERT_TRUE(download);
+  std::ostringstream bytes;
+  bytes << download.rdbuf();
+  EXPECT_EQ(bytes.str(), expected_body);
+}
 
 INSTANTIATE_TEST_SUITE_P(
   DownloadFileTests,
   DownloadFileTest,
   testing::Values(
-    std::make_tuple(URL_1, "hello.txt"),
-    std::make_tuple(URL_2, "hello-redirect.txt")
+    std::make_tuple("/hello", "http-download-test-body.txt", "hello!"),
+    std::make_tuple("/redirect", "http-download-test-redirect.txt", "redirect body")
   )
 );
 
