@@ -80,6 +80,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/windows/sudovda_inventory.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/sudovda_inventory.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/sudovda_inventory_detail.h"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/sudovda_package.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/sudovda_package.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/source_backend.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/source_backend.h"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/source_startup.cpp"
@@ -117,6 +119,7 @@ list(PREPEND PLATFORM_LIBRARIES
         synchronization.lib
         userenv
         uuid
+        wintrust
         ws2_32
         wsock32
 )
