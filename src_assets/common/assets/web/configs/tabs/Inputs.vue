@@ -74,7 +74,7 @@ const keybindingPairs = ref(parseKeybindings(config.value.keybindings))
 
 const driverProfiles = new Map([
   ['vigembus', new Set(['auto', 'x360', 'ds4'])],
-  ['nonary', new Set(['auto', 'xseries'])],
+  ['nonary', new Set(['auto', 'xseries', 'switch'])],
 ])
 const selectedDriverProfiles = computed(() => props.platform === 'windows' ? driverProfiles.get(config.value.gamepad_driver) : undefined)
 const profileAvailable = profile => selectedDriverProfiles.value?.has(profile) ?? true

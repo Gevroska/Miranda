@@ -1313,9 +1313,10 @@ namespace platf {
    * @param input Platform input backend that owns the virtual gamepad.
    * @param id Global and client-relative identifiers for the resumed controller.
    * @param feedback_queue Queue used to return gamepad feedback to the resumed client.
+   * @param arrival Latest controller announcement, if the client has sent one.
    * @return 0 when the gamepad exists and was rebound; otherwise -1.
    */
-  int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue);
+  int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue, const gamepad_arrival_t *arrival = nullptr);
   /**
    * @brief Release gamepad resources.
    *

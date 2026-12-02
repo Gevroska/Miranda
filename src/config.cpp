@@ -1885,7 +1885,7 @@ namespace config {
                                                                       });
     string_restricted_f(vars, "gamepad"s, input.gamepad, get_supported_gamepad_options());
 #ifdef _WIN32
-    if (input.gamepad_driver == GAMEPAD_DRIVER_NONARY && input.gamepad != "auto"sv && input.gamepad != "xseries"sv) {
+    if (input.gamepad_driver == GAMEPAD_DRIVER_NONARY && input.gamepad != "auto"sv && input.gamepad != "xseries"sv && input.gamepad != "switch"sv) {
       BOOST_LOG(warning) << "Gamepad type '"sv << input.gamepad << "' is not supported by the Nonary backend; using automatic selection"sv;
       input.gamepad = "auto";
     }

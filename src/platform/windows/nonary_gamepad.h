@@ -11,7 +11,10 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <thread>
+#include <vector>
 
 // lib includes
 #include <libvirtualgamepad/client.h>
@@ -21,12 +24,21 @@
 
 namespace platf::nonary {
   /**
-   * @brief Translate Sunshine's normalized state into a bounded Xbox Series report.
+   * @brief Translate Sunshine's normalized state into a bounded gamepad report.
    * @param index Driver slot to update.
    * @param state Button, axis, and trigger state.
    * @return Input report with the driver ABI version and supported button bits.
    */
-  lvg::input_state_request xbox_series_report(std::uint32_t index, const gamepad_state_t &state);
+  lvg::input_state_request input_report(std::uint32_t index, const gamepad_state_t &state);
+
+  /** @brief Select an implemented profile that the connected driver reported as available. */
+  std::optional<lvg::profile> choose_profile(std::string_view configured, std::uint8_t client_type, lvg::profile_mask_t available);
+
+  /** @brief Translate a known motion kind to the Nonary ABI's signed milli-units. */
+  std::optional<lvg::motion_state_request> motion_report(std::uint32_t index, const gamepad_motion_t &motion);
+
+  /** @brief Translate Moonlight's battery state and percentage to the driver ABI. */
+  lvg::battery_state_request battery_report(std::uint32_t index, const gamepad_battery_t &battery);
 
   /** @brief Bound retries while the driver removes the old child after host resume. */
   class removal_recovery_t {
@@ -65,19 +77,24 @@ namespace platf::nonary {
   /** @brief Own the exact driver connection and feedback destination for each controller. */
   class gamepads_t {
   public:
-    /** @brief Query whether the connected driver provides the Xbox Series profile. */
-    static bool supports_xbox_series();
+    /** @brief Query the connected driver's Xbox Series and Switch Pro profile availability. */
+    static std::vector<supported_gamepad_t> supported_gamepads();
+
+    /** @brief Check whether the configured policy can use Switch Pro motion. */
+    static bool supports_motion(std::string_view configured);
 
     /**
-     * @brief Create an Xbox Series controller and attach its feedback destination.
+     * @brief Create the selected controller and attach its feedback destination.
      * @param id Global slot and client-relative controller index.
+     * @param configured Selected host profile or automatic selection.
+     * @param metadata Client type and input capabilities.
      * @param feedback Destination queue for this client's feedback.
      * @return True when the driver created the controller.
      */
-    bool allocate(const gamepad_id_t &id, feedback_queue_t feedback);
+    bool allocate(const gamepad_id_t &id, std::string_view configured, const gamepad_arrival_t &metadata, feedback_queue_t feedback);
 
-    /** @brief Change the feedback destination of a retained controller, if present. */
-    bool rebind(const gamepad_id_t &id, feedback_queue_t feedback);
+    /** @brief Change the feedback destination or refresh capabilities of a retained controller. */
+    bool rebind(const gamepad_id_t &id, feedback_queue_t feedback, const gamepad_arrival_t *arrival);
 
     /** @brief Release the controller if this backend owns the slot. */
     bool release(int nr);
@@ -85,13 +102,24 @@ namespace platf::nonary {
     /** @brief Submit gamepad state if this backend owns the slot. */
     bool update(int nr, const gamepad_state_t &state);
 
+    /** @brief Submit Switch Pro motion if the backend owns the addressed slot. */
+    bool motion(const gamepad_motion_t &motion);
+
+    /** @brief Submit Switch Pro battery state if the backend owns the addressed slot. */
+    bool battery(const gamepad_battery_t &battery);
+
   private:
     struct slot_t {
       /** @brief Recreate this slot on the original connection if Windows removed its child. */
       bool restore_controller(std::uint32_t index);
 
+      /** @brief Request motion events reported as available by the connected client. */
+      void request_motion() const;
+
       lvg::client device;  ///< Exclusive client-side ownership handle for this virtual controller.
+      lvg::profile selected_profile {};  ///< Profile that belongs to this slot across rebind and resume.
       std::uint8_t client_index {};  ///< Index understood by the current feedback recipient.
+      std::uint16_t client_capabilities {};  ///< Client motion capabilities for feedback.
       feedback_queue_t feedback;  ///< Feedback queue for the current client.
       removal_recovery_t recovery;  ///< Bounded re-creation while the logical controller is retained.
     };
