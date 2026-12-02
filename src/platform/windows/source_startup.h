@@ -1,6 +1,6 @@
 /**
  * @file src/platform/windows/source_startup.h
- * @brief Inactive Windows startup inspection, exact owned reconstruction and ordinary exclusion.
+ * @brief Windows recovery startup inspection, exact owned reconstruction and ordinary exclusion.
  */
 #pragma once
 
@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 #ifdef SUNSHINE_TESTS
   #include <functional>
@@ -23,10 +24,39 @@
 #include <display_device/windows/types.h>
 
 // local includes
+#include "recovery_storage.h"
 #include "source_backend.h"
 #include "src/display_device.h"
 
 namespace platf::source_startup {
+  /** @brief Bounded startup status for administration and admission, without storage identifiers. */
+  enum class runtime_status_e {
+    uninspected,
+    legacy_runtime,
+    installation_unverified,
+    custody_required,
+    ordinary_recovery_pending,
+    owned_recovery_pending,
+    foreign_journal,
+    unexpected_owned_journal,
+    conflicting_recovery,
+    invalid_recovery
+  };
+
+  /** @brief Return the copied startup status without native calls or storage reads. */
+  runtime_status_e runtime_status();
+
+  /** @brief Translate the copied status to a fixed public identifier. */
+  std::string_view status_name(runtime_status_e status);
+
+  /** @brief Whether startup is withholding ordinary runtime and host admission. */
+  bool runtime_blocked();
+
+#ifdef SUNSHINE_TESTS
+  /** @brief Exchange the published status while exercising application routes in a fixture. */
+  runtime_status_e test_exchange_runtime_status(runtime_status_e status);
+#endif
+
   /** @brief Checked storage classification; pending does not confer ownership or driver authority. */
   enum class store_state_e {
     unchecked,
@@ -80,6 +110,13 @@ namespace platf::source_startup {
    */
   class coordinator_t {
   public:
+    /**
+     * @brief Inspect the Windows installation before starting ordinary display management.
+     * @details A clean legacy footprint preserves the previous runtime path. Any installed
+     * evidence or uncertainty excludes ordinary display changes while administration stays available.
+     */
+    static runtime_status_e initialize_runtime(const std::filesystem::path &ordinary_state);
+
     /** @brief Copy locations and allocate local state without native or storage access. */
     explicit coordinator_t(paths_t paths);
     /** @brief Release local state while DD_DATA retains any unresolved ordinary exclusion. */
@@ -112,6 +149,13 @@ namespace platf::source_startup {
     status_t status() const;
 
 #ifdef SUNSHINE_TESTS
+    /** @brief Run the installed decision with fixture observations and the real bounded store reads. */
+    static runtime_status_e test_inspect_runtime(
+      const std::expected<std::optional<recovery_storage::provisioned_leaf_t>, recovery_storage::error_e> &layout,
+      const std::filesystem::path &ordinary_state,
+      const std::function<std::expected<recovery_storage::provisioned_leaf_t, recovery_storage::error_e>()> &recheck
+    );
+
     /** @brief Storage outcomes injected only into the same classifier, never into production authority. */
     struct test_file_t {
       store_state_e access {store_state_e::absent};  ///< absent, completed_empty (read bytes), unreadable or unsafe_path.
@@ -130,6 +174,13 @@ namespace platf::source_startup {
 #endif
 
   private:
+    template<class Recheck>
+    static runtime_status_e inspect_runtime(
+      const std::expected<std::optional<recovery_storage::provisioned_leaf_t>, recovery_storage::error_e> &layout,
+      const std::filesystem::path &ordinary_state,
+      Recheck recheck
+    );
+
     friend class source_backend::recovery_context_t;
     /** @brief Freshly check both immutable stores and release only the context's original gate. */
     static bool release_recovery(source_backend::recovery_context_t &context, std::uint64_t generation);

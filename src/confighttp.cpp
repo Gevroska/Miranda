@@ -37,6 +37,7 @@
 
 #ifdef _WIN32
   #include "platform/windows/misc.h"
+  #include "platform/windows/source_startup.h"
   #include "platform/windows/utf_utils.h"
 
   #include <Windows.h>
@@ -1765,6 +1766,28 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+#ifdef _WIN32
+  /** @brief Report the bounded startup decision to the authenticated administration client. */
+  void getDisplayRecoveryStatus(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request, true)) {
+      return;
+    }
+    const auto startup = platf::source_startup::runtime_status();
+    const nlohmann::json result {
+      {"status", true},
+      {"state", platf::source_startup::status_name(startup)},
+      {"launch_allowed", startup == platf::source_startup::runtime_status_e::legacy_runtime},
+    };
+    const SimpleWeb::CaseInsensitiveMultimap headers {
+      {"Content-Type", "application/json"},
+      {"X-Frame-Options", "DENY"},
+      {"Content-Security-Policy", "frame-ancestors 'none';"},
+      {"Cache-Control", "no-store"},
+    };
+    response->write(SimpleWeb::StatusCode::success_ok, result.dump(), headers);
+  }
+#endif
+
   /**
    * @brief Get the locale setting. This endpoint does not require authentication.
    * @param response The HTTP response object.
@@ -2822,6 +2845,9 @@ namespace confighttp {
     server.resource["^/api/config$"]["GET"] = getConfig;
     server.resource["^/api/config$"]["POST"] = saveConfig;
     server.resource["^/api/configLocale$"]["GET"] = getLocale;
+#ifdef _WIN32
+    server.resource["^/api/display-recovery-status$"]["GET"] = getDisplayRecoveryStatus;
+#endif
     configure_pairing_invitation_routes(server);
     server.resource["^/api/password$"]["POST"] = savePassword;
     server.resource["^/api/pin$"]["DELETE"] = cancelPairing;

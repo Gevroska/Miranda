@@ -35,6 +35,11 @@
 #include <src/process.h>
 #include <src/rtsp.h>
 
+#ifdef _WIN32
+  #include <src/platform/windows/source_startup.h>
+  #include <src/utility.h>
+#endif
+
 namespace {
   using namespace std::chrono_literals;
   using boost::asio::ip::tcp;
@@ -1006,6 +1011,39 @@ namespace {
     EXPECT_FALSE(rtsp_stream::test_support::token_authorized(first));
     EXPECT_FALSE(rtsp_stream::test_support::token_authorized(second));
   }
+
+#ifdef _WIN32
+  TEST_F(HttpsClientIdentityTest, BlockedDisplayRecoveryRefusesStreamAndHostPreparation) {
+    using namespace platf::source_startup;
+    start_server(true, true);
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::launch));
+    const auto identity = nvhttp::current_client(uuid_a, credentials_a.x509);
+    ASSERT_TRUE(identity);
+    const auto previous = test_exchange_runtime_status(runtime_status_e::owned_recovery_pending);
+    const auto restore = util::fail_guard([&] {
+      test_exchange_runtime_status(previous);
+    });
+
+    const SimpleWeb::CaseInsensitiveMultimap args {{"rikey", "00112233445566778899aabbccddeeff"}, {"rikeyid", "1"}};
+    auto admission = nvhttp::test_support::make_launch_session(*identity, args);
+    bool prepared = false;
+    EXPECT_EQ(rtsp_stream::prepare_launch(admission, [&] {
+                prepared = true;
+                return 200;
+              }),
+              503);
+    EXPECT_FALSE(prepared);
+    EXPECT_FALSE(rtsp_stream::launch_session_raise(admission));
+    EXPECT_EQ(rtsp_stream::launch_host_app({}, "11111111-1111-4111-8111-111111111111"), rtsp_stream::host_launch_result_e::display_unavailable);
+    for (const auto *route : {"/launch", "/resume"}) {
+      auto client = connect_client(&credentials_a);
+      send(*client, std::string {"GET "} + route + "?rikey=00112233445566778899aabbccddeeff&rikeyid=1&appid=7&localAudioPlayMode=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      const auto response = read_response(*client);
+      EXPECT_TRUE(response.contains("status_code=\"503\"")) << route;
+      EXPECT_FALSE(response.contains("sessionUrl0")) << route;
+    }
+  }
+#endif
 
   /** @brief Check the XML failure result and absence of admission details. */
   void expect_stream_rejection(std::string_view response, std::string_view route, int status) {

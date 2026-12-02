@@ -12,6 +12,7 @@
   #include <cstdlib>
   #include <cstring>
   #include <functional>
+  #include <future>
   #include <tuple>
   #include <type_traits>
 
@@ -34,6 +35,16 @@ namespace platf::audio::tests {
   bool capture_follows_default_device(IMMDeviceEnumerator *device_enum, IMMDevice *capture_device);
   capture_e simulate_default_device_change(bool follows_default_device, bool install_callback, bool render_device_changed, int &callback_count);
 }  // namespace platf::audio::tests
+
+TEST(WindowsAudioAdministrationTest, InitializesTheAdministrativeComApartment) {
+  auto probe = std::async(std::launch::async, [] {
+    const auto administration = platf::init_for_administration();
+    APTTYPE apartment {};
+    APTTYPEQUALIFIER qualifier {};
+    return administration && SUCCEEDED(CoGetApartmentType(&apartment, &qualifier)) && apartment == APTTYPE_MTA;
+  });
+  EXPECT_TRUE(probe.get());
+}
 
 namespace {
   class fake_property_store_t final: public IPropertyStore {

@@ -7,7 +7,10 @@
 
 #ifdef _WIN32
   // standard includes
+  #include <algorithm>
+  #include <array>
   #include <atomic>
+  #include <bit>
   #include <condition_variable>
   #include <filesystem>
   #include <fstream>
@@ -721,6 +724,27 @@ namespace {
       files.push_back(path);
     }
 
+    platf::recovery_storage::provisioned_leaf_t journal_observation(platf::recovery_storage::mode_e mode) const {
+      const auto file = CreateFileW(paths.owned_journal.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+      EXPECT_NE(file, INVALID_HANDLE_VALUE);
+      FILE_ID_INFO native {};
+      if (file != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(GetFileInformationByHandleEx(file, FileIdInfo, &native, sizeof(native)));
+        EXPECT_TRUE(CloseHandle(file));
+      }
+      platf::recovery_storage::file_id_t id {native.VolumeSerialNumber};
+      std::ranges::copy(native.FileId.Identifier, id.file_id.begin());
+      const GUID deployment {0x11223344, 0x5566, 0x7788, {0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xf0, 0x01}};
+      return {{mode, std::bit_cast<std::array<std::uint8_t, 16>>(deployment), {}}, paths.owned_journal, id};
+    }
+
+    runtime_status_e inspect_installed(platf::recovery_storage::mode_e mode) const {
+      const auto observation = journal_observation(mode);
+      return coordinator_t::test_inspect_runtime(std::optional {observation}, paths.ordinary_state, [&] {
+        return observation;
+      });
+    }
+
     void SetUp() override {
       BaseTest::SetUp();
       test_reset_display_device();
@@ -740,6 +764,79 @@ namespace {
     }
   };
 }  // namespace
+
+TEST_F(SourceStartupStorageTest, RuntimeLegacyEligibilityDoesNotOpenInstalledStorageOrFenceOrdinary) {
+  const auto status = coordinator_t::test_inspect_runtime(std::nullopt, paths.ordinary_state, []() -> std::expected<platf::recovery_storage::provisioned_leaf_t, platf::recovery_storage::error_e> {
+    ADD_FAILURE() << "The legacy footprint has no protected leaf to recheck";
+    return std::unexpected(platf::recovery_storage::error_e::no_install_record);
+  });
+  EXPECT_EQ(status, runtime_status_e::legacy_runtime);
+  EXPECT_FALSE(ordinary_startup_recovery().mutation_excluded);
+}
+
+TEST_F(SourceStartupStorageTest, RuntimeKeepsBothInstalledModesExcludedEvenWithAnEmptyJournal) {
+  using platf::recovery_storage::mode_e;
+  write(paths.owned_journal, {});
+  for (const auto mode : {mode_e::native_only, mode_e::recovery_managed}) {
+    EXPECT_EQ(inspect_installed(mode), runtime_status_e::custody_required);
+    EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+    test_reset_display_device();
+  }
+  write(paths.ordinary_state, toJson(pending_state()));
+  EXPECT_EQ(inspect_installed(mode_e::native_only), runtime_status_e::ordinary_recovery_pending);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+}
+
+TEST_F(SourceStartupStorageTest, RuntimeSeparatesMatchingForeignMalformedAndConflictingJournals) {
+  using platf::recovery_storage::mode_e;
+  auto owned = pending_owned();
+  write(paths.owned_journal, owned.dump());
+  EXPECT_EQ(inspect_installed(mode_e::recovery_managed), runtime_status_e::foreign_journal);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+  test_reset_display_device();
+
+  owned["deployment"] = "11223344-5566-7788-99aa-bbccddeef001";
+  write(paths.owned_journal, owned.dump());
+  EXPECT_EQ(inspect_installed(mode_e::native_only), runtime_status_e::unexpected_owned_journal);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+  test_reset_display_device();
+
+  EXPECT_EQ(inspect_installed(mode_e::recovery_managed), runtime_status_e::owned_recovery_pending);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+  test_reset_display_device();
+
+  write(paths.ordinary_state, toJson(pending_state()));
+  EXPECT_EQ(inspect_installed(mode_e::recovery_managed), runtime_status_e::conflicting_recovery);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+  test_reset_display_device();
+
+  write(paths.owned_journal, "{malformed");
+  EXPECT_EQ(inspect_installed(mode_e::recovery_managed), runtime_status_e::invalid_recovery);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+}
+
+TEST_F(SourceStartupStorageTest, RuntimeRefusesPartialInstallationAndChangedNativeJournalIdentity) {
+  using namespace platf::recovery_storage;
+  EXPECT_EQ(coordinator_t::test_inspect_runtime(std::unexpected(error_e::incomplete), paths.ordinary_state, []() -> std::expected<provisioned_leaf_t, error_e> {
+              ADD_FAILURE() << "An incomplete installation has no protected leaf to recheck";
+              return std::unexpected(error_e::incomplete);
+            }),
+            runtime_status_e::installation_unverified);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+  test_reset_display_device();
+
+  write(paths.owned_journal, {});
+  const auto initial = journal_observation(mode_e::recovery_managed);
+  const auto displaced = directory / "displaced.state";
+  ASSERT_TRUE(MoveFileExW(paths.owned_journal.c_str(), displaced.c_str(), 0));
+  files.push_back(displaced);
+  write(paths.owned_journal, {});
+  EXPECT_EQ(coordinator_t::test_inspect_runtime(std::optional {initial}, paths.ordinary_state, [&] {
+              return initial;
+            }),
+            runtime_status_e::invalid_recovery);
+  EXPECT_TRUE(ordinary_startup_recovery().mutation_excluded);
+}
 
 TEST_F(SourceStartupStorageTest, ChecksRealAbsentEmptyAndPinnedLibraryBytesWithoutInitializingManager) {
   coordinator_t coordinator {paths};

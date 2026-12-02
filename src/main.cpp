@@ -12,6 +12,9 @@
 #include <iostream>
 
 // platform includes
+#ifdef _WIN32
+  #include "platform/windows/source_startup.h"
+#endif
 #ifdef __APPLE__
   #include "platform/macos/misc.h"
 
@@ -288,17 +291,29 @@ int main(int argc, char *argv[]) {
   config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
 #endif
 
-  // Adding guard here first as it also performs recovery after crash,
-  // otherwise people could theoretically end up without display output.
-  // It also should be destroyed before forced shutdown to expedite the cleanup.
-  auto display_device_deinit_guard = display_device::init(platf::appdata() / "display_device.state", config::video);
-  if (!display_device_deinit_guard) {
-    BOOST_LOG(error) << "Display device session failed to initialize"sv;
+  const auto ordinary_state = platf::appdata() / "display_device.state";
+#ifdef _WIN32
+  // Classify the footprint before ordinary initialization can start display restoration.
+  const auto recovery_status = platf::source_startup::coordinator_t::initialize_runtime(ordinary_state);
+  const bool display_runtime_available = recovery_status == platf::source_startup::runtime_status_e::legacy_runtime;
+  if (!display_runtime_available) {
+    BOOST_LOG(warning) << "Display recovery is withholding streaming and host launch (" << platf::source_startup::status_name(recovery_status) << ").";
+  }
+#else
+  constexpr bool display_runtime_available = true;
+#endif
+  // Destroy the settings guard before forced shutdown to expedite ordinary cleanup.
+  std::unique_ptr<platf::deinit_t> display_device_deinit_guard;
+  if (display_runtime_available) {
+    display_device_deinit_guard = display_device::init(ordinary_state, config::video);
+    if (!display_device_deinit_guard) {
+      BOOST_LOG(error) << "Display device session failed to initialize"sv;
+    }
   }
 
 #ifdef _WIN32
   // Modify relevant NVIDIA control panel settings if the system has corresponding gpu
-  if (nvprefs_instance.load()) {
+  if (display_runtime_available && nvprefs_instance.load()) {
     // Restore global settings to the undo file left by improper termination of sunshine.exe
     nvprefs_instance.restore_from_and_delete_undo_file_if_exists();
     // Modify application settings for sunshine.exe
@@ -438,7 +453,11 @@ int main(int argc, char *argv[]) {
   // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
   // This allows access to the UI to fix configuration problems or view the logs.
 
+#ifdef _WIN32
+  auto platf_deinit_guard = display_runtime_available ? platf::init() : platf::init_for_administration();
+#else
   auto platf_deinit_guard = platf::init();
+#endif
   if (!platf_deinit_guard) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
   }
@@ -455,15 +474,16 @@ int main(int argc, char *argv[]) {
     BOOST_LOG(error) << "Proc failed to initialize"sv;
   }
 
-  reed_solomon_init();
-  auto input_deinit_guard = input::init();
-
-  if (config::input.controller && input::probe_gamepads()) {
-    BOOST_LOG(warning) << "No gamepad input is available"sv;
-  }
-
-  if (video::probe_encoders()) {
-    BOOST_LOG(error) << "Video failed to find working encoder"sv;
+  std::unique_ptr<platf::deinit_t> input_deinit_guard;
+  if (display_runtime_available) {
+    reed_solomon_init();
+    input_deinit_guard = input::init();
+    if (config::input.controller && input::probe_gamepads()) {
+      BOOST_LOG(warning) << "No gamepad input is available"sv;
+    }
+    if (video::probe_encoders()) {
+      BOOST_LOG(error) << "Video failed to find working encoder"sv;
+    }
   }
 
   if (http::init()) {
@@ -480,14 +500,17 @@ int main(int argc, char *argv[]) {
   nvhttp::initialize_state();
 
   std::unique_ptr<platf::deinit_t> mDNS;
-  auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {
-    mDNS = platf::publish::start();
-  });
-
+  std::future<void> sync_mDNS;
   std::unique_ptr<platf::deinit_t> upnp_unmap;
-  auto sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
-    upnp_unmap = upnp::start();
-  });
+  std::future<void> sync_upnp;
+  if (display_runtime_available) {
+    sync_mDNS = std::async(std::launch::async, [&mDNS]() {
+      mDNS = platf::publish::start();
+    });
+    sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
+      upnp_unmap = upnp::start();
+    });
+  }
 
   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
   if (shutdown_event->peek()) {

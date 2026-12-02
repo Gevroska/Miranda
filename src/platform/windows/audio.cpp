@@ -1631,13 +1631,17 @@ namespace platf {
     return control;
   }
 
+  std::unique_ptr<deinit_t> init_for_administration() {
+    return std::make_unique<platf::audio::co_init_t>();
+  }
+
   std::unique_ptr<deinit_t> init() {
     if (dxgi::init()) {
       return nullptr;
     }
 
     // Initialize COM
-    auto co_init = std::make_unique<platf::audio::co_init_t>();
+    auto co_init = init_for_administration();
 
     // If Steam Streaming Speakers are currently the default audio device,
     // change the default to something else (if another device is available).

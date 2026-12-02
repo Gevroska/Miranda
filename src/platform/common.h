@@ -1344,6 +1344,11 @@ namespace platf {
    */
   [[nodiscard]] std::unique_ptr<deinit_t> init();
 
+#ifdef _WIN32
+  /** @brief Initialize Windows COM for administration while media startup is excluded. */
+  [[nodiscard]] std::unique_ptr<deinit_t> init_for_administration();
+#endif
+
   /**
    * @brief Returns the current computer name in UTF-8.
    * @return Computer name or a placeholder upon failure.

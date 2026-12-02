@@ -395,6 +395,45 @@ namespace {
     ASSERT_TRUE(leaf) << static_cast<int>(leaf.error());
     EXPECT_EQ(leaf->installation, provisioned->leaf.installation);
     EXPECT_EQ(leaf->journal_id, provisioned->leaf.journal_id);
+    const auto startup = test::inspect_startup_storage(roots);
+    ASSERT_TRUE(startup && *startup);
+    EXPECT_EQ((*startup)->installation, provisioned->leaf.installation);
+    EXPECT_EQ((*startup)->journal_id, provisioned->leaf.journal_id);
+  }
+
+  TEST_F(RecoveryProvisionTest, StartupDistinguishesAbsentFootprintFromOrphanAndPartialState) {
+    ASSERT_TRUE(create_directory(roots.program_data / L"Unrelated", directory_sddl()));
+    const auto legacy = test::inspect_startup_storage(roots);
+    ASSERT_TRUE(legacy);
+    EXPECT_FALSE(*legacy);
+
+    ASSERT_TRUE(create_directory(product_path(), directory_sddl()));
+    const auto orphan = test::inspect_startup_storage(roots);
+    ASSERT_FALSE(orphan);
+    EXPECT_EQ(orphan.error(), error_e::incomplete);
+    ASSERT_TRUE(RemoveDirectoryW(product_path().c_str()));
+
+    product = create_key(software.get(), L"Miranda", registry_sddl());
+    ASSERT_TRUE(product);
+    const auto partial = test::inspect_startup_storage(roots);
+    ASSERT_FALSE(partial);
+    EXPECT_EQ(partial.error(), error_e::incomplete);
+    EXPECT_FALSE(fs::exists(product_path()));
+  }
+
+  TEST_F(RecoveryStorageTest, StartupRejectsMissingLeafAndMalformedManifest) {
+    const auto missing = test::inspect_startup_storage(roots);
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error(), error_e::incomplete);
+
+    auto invalid = manifest();
+    invalid[16] = 3;
+    ASSERT_EQ(write_manifest(invalid), ERROR_SUCCESS);
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl(), "retained state"));
+    const auto malformed = test::inspect_startup_storage(roots);
+    ASSERT_FALSE(malformed);
+    EXPECT_EQ(malformed.error(), error_e::unsafe);
+    EXPECT_EQ(read_file(journal_path()), "retained state");
   }
 
   TEST_F(RecoveryProvisionTest, RefusesAnExistingProductDirectoryWithoutCreatingTheRegistryKey) {

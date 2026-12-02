@@ -108,6 +108,11 @@ namespace confighttp {
   void getLocale(const resp_https_t &response, const req_https_t &request);
   void getCSRFToken(const resp_https_t &response, const req_https_t &request);
 
+#ifdef _WIN32
+  /** @brief Report the bounded startup decision to the authenticated administration client. */
+  void getDisplayRecoveryStatus(const resp_https_t &response, const req_https_t &request);
+#endif
+
   /**
    * @brief List authenticated pairing requests awaiting operator approval.
    *

@@ -15,6 +15,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 #ifdef SUNSHINE_TESTS
   #include <functional>
@@ -135,6 +136,13 @@ namespace platf::recovery_storage {
   std::expected<provisioned_leaf_t, error_e> inspect_machine_provisioned_leaf();
 
   /**
+   * @brief Distinguish a checked installation, a legacy runtime candidate, and uncertain storage.
+   * @details An empty successful result means neither fixed product origin was found under checked
+   * ancestors. That observation supplies no erased-history proof or installer serialization.
+   */
+  std::expected<std::optional<provisioned_leaf_t>, error_e> inspect_machine_startup_storage();
+
+  /**
    * @brief Provision a fresh fixed machine installation or observe an existing one.
    * @details Requires installer access to the verified machine origins. The zero-length journal
    * and its directory are checked before the manifest is written. Prior or partial storage is
@@ -156,6 +164,9 @@ namespace platf::recovery_storage {
 
     /** @brief Inspect the provisioned leaf on private roots with an optional between-scan race hook. */
     std::expected<provisioned_leaf_t, error_e> inspect_provisioned_leaf(const roots_t &roots, const std::function<void()> &between_scans = {});
+
+    /** @brief Apply the runtime footprint check to private test origins. */
+    std::expected<std::optional<provisioned_leaf_t>, error_e> inspect_startup_storage(const roots_t &roots);
 
     /** @brief Checkpoints for testing concurrent fixture changes during provisioning. */
     struct provision_hooks_t {
