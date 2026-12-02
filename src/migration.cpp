@@ -93,16 +93,49 @@ namespace migration {
       return std::nullopt;
     }
 
-    void note_apollo_environment(const json &value, std::string_view field, const report_context &report) {
-      const auto has_apollo_environment = [](const json &entry) {
-        if (!entry.is_string()) {
+    struct apollo_environment {
+      bool enabled;
+      bool scaled_dimensions = false;
+    };
+
+    bool references_variable(std::string_view text, std::string_view name, bool prefix) {
+      const auto identifier = [](char ch) {
+        const auto lower = lower_ascii(ch);
+        return (lower >= 'a' && lower <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+      };
+      for (std::size_t next = 0; next < text.size();) {
+        const auto match = std::ranges::search(text.substr(next), name, {}, lower_ascii);
+        if (match.empty()) {
           return false;
         }
-        const auto &text = entry.get_ref<const std::string &>();
-        return std::ranges::search(text, "apollo_"sv, {}, lower_ascii).begin() != text.end();
+        const auto start = static_cast<std::size_t>(match.begin() - text.begin());
+        const auto end = start + name.size();
+        if ((start == 0 || !identifier(text[start - 1])) && (prefix || end == text.size() || !identifier(text[end]))) {
+          return true;
+        }
+        next = end;
+      }
+      return false;
+    }
+
+    void note_apollo_environment(const json &value, std::string_view field, apollo_environment environment, const report_context &report) {
+      if (!environment.enabled) {
+        return;
+      }
+      const auto has_variable = [&](std::string_view name, bool prefix = false) {
+        const auto matches = [&](const json &entry) {
+          return entry.is_string() && references_variable(entry.get_ref<const std::string &>(), name, prefix);
+        };
+        return matches(value) || (value.is_array() && std::ranges::any_of(value, matches));
       };
-      if (has_apollo_environment(value) || (value.is_array() && std::ranges::any_of(value, has_apollo_environment))) {
+      if (has_variable("apollo_", true)) {
         report.add(issue_code::predecessor_environment, field);
+      }
+      if (has_variable("sunshine_client_fps")) {
+        report.add(issue_code::predecessor_fps, field);
+      }
+      if (environment.scaled_dimensions && (has_variable("sunshine_client_width") || has_variable("sunshine_client_height"))) {
+        report.add(issue_code::predecessor_dimensions, field);
       }
     }
 
@@ -112,7 +145,7 @@ namespace migration {
       typed_json
     };
 
-    bool convert_prep(json &commands, bool apollo, prep_booleans booleans, const report_context &report, const std::string &field) {
+    bool convert_prep(json &commands, apollo_environment environment, prep_booleans booleans, const report_context &report, const std::string &field) {
       if (!commands.is_array()) {
         report.add(issue_code::invalid_value, field);
         return false;
@@ -146,9 +179,7 @@ namespace migration {
               report.add(issue_code::invalid_value, item_field);
               return false;
             }
-            if (apollo) {
-              note_apollo_environment(*item, item_field, report);
-            }
+            note_apollo_environment(*item, item_field, environment, report);
           } else {
             report.add(issue_code::unsupported_field, item_field);
             item = command.erase(item);
@@ -160,7 +191,8 @@ namespace migration {
       return true;
     }
 
-    bool convert_app(json &app, bool apollo, bool apollo_legacy, const report_context &report) {
+    bool convert_app(json &app, apollo_environment environment, bool apollo_legacy, const report_context &report) {
+      const bool apollo = environment.enabled;
       if (!app.is_object() || !app.contains("name") || !plain_text(app["name"])) {
         report.add(issue_code::invalid_value, "name");
         return false;
@@ -175,9 +207,7 @@ namespace migration {
             report.add(issue_code::invalid_value, key);
             return false;
           }
-          if (apollo) {
-            note_apollo_environment(*item, key, report);
-          }
+          note_apollo_environment(*item, key, environment, report);
           if (key == "image-path" && item->is_string() && *item != "" && *item != "desktop.png" && *item != "steam.png" && *item != "./assets/steam.png") {
             report.add(issue_code::external_asset, key);
           }
@@ -194,7 +224,7 @@ namespace migration {
           }
           const auto booleans = !apollo ? prep_booleans::property_tree : apollo_legacy ? prep_booleans::legacy_apollo :
                                                                                          prep_booleans::typed_json;
-          if (!convert_prep(*item, apollo, booleans, report, key)) {
+          if (!convert_prep(*item, environment, booleans, report, key)) {
             return false;
           }
         } else if (key != "exit-timeout" && key != "uuid" && (key != "id" || apollo)) {
@@ -212,7 +242,7 @@ namespace migration {
       return true;
     }
 
-    std::optional<std::string> convert_catalog(std::string_view bytes, bool apollo, report_context report) {
+    std::optional<std::string> convert_catalog(std::string_view bytes, bool apollo, report_context report, bool &scaled_apps) {
       try {
         auto tree = proc::catalog::parse(std::string {bytes});
         if (!tree.is_object() || !tree.contains("apps")) {
@@ -250,9 +280,6 @@ namespace migration {
         if (apollo) {
           // Apollo evaluates environment entries in sorted key order using nlohmann::json.
           environment = nlohmann::json(environment);
-          for (const auto &value : environment) {
-            note_apollo_environment(value, "env", report);
-          }
         }
         for (auto item = tree.begin(); item != tree.end();) {
           const auto &key = item.key();
@@ -268,10 +295,20 @@ namespace migration {
         std::set<std::string> uuids;
         std::set<int> ids;
         auto &filtered_apps = tree["apps"];
+        const auto uses_scaling = [apollo](const json &app) {
+          const auto scale = app.find("scale-factor");
+          return apollo && scale != app.end() && *scale != 100 && *scale != "100";
+        };
+        scaled_apps = std::ranges::any_of(filtered_apps, uses_scaling);
+        if (apollo) {
+          for (const auto &value : tree["env"]) {
+            note_apollo_environment(value, "env", {true, scaled_apps}, report);
+          }
+        }
         for (std::size_t index = 0; index < filtered_apps.size(); ++index) {
           report.position = index + 1;
           auto &app = filtered_apps[index];
-          if (!convert_app(app, apollo, apollo_legacy, report)) {
+          if (!convert_app(app, {apollo, uses_scaling(app)}, apollo_legacy, report)) {
             return std::nullopt;
           }
           if (auto uuid = app.find("uuid"); uuid != app.end() && *uuid != "") {
@@ -357,10 +394,10 @@ namespace migration {
       return entries % 2 == 0 ? std::optional {output + ']'} : std::nullopt;
     }
 
-    std::optional<std::string> convert_global_prep(std::string_view value, bool apollo, const report_context &report) {
+    std::optional<std::string> convert_global_prep(std::string_view value, apollo_environment environment, const report_context &report) {
       try {
         auto commands = proc::catalog::parse(std::string {value});
-        if (!convert_prep(commands, apollo, prep_booleans::property_tree, report, "global_prep_cmd")) {
+        if (!convert_prep(commands, environment, prep_booleans::property_tree, report, "global_prep_cmd")) {
           return std::nullopt;
         }
         // The runtime config lexer treats brackets and '#' literally, even inside JSON strings.
@@ -433,7 +470,27 @@ namespace migration {
       }
     }
 
-    std::optional<std::string> convert_setting(std::string_view field, std::string_view value, bool apollo, const report_context &report) {
+    bool is_scalar_setting_value(std::string_view value) {
+      if (value.find_first_of("\r\n#") != value.npos) {
+        return false;
+      }
+      if (!value.starts_with('[')) {
+        return true;
+      }
+      // The runtime treats brackets inside quotes as delimiters, too.
+      std::size_t depth = 1;
+      for (std::size_t i = 1; i < value.size(); ++i) {
+        if (value[i] == '[') {
+          ++depth;
+        } else if (value[i] == ']' && --depth == 0) {
+          return i + 1 == value.size();
+        }
+      }
+      return false;
+    }
+
+    std::optional<std::string> convert_setting(std::string_view field, std::string_view value, apollo_environment environment, const report_context &report) {
+      const bool apollo = environment.enabled;
       if (in("pkey cert file_state credentials_file origin_web_ui_allowed csrf_allowed_origins upnp bind_address flags enable_pairing", field)) {
         report.add(issue_code::security_setting, field);
         return std::nullopt;
@@ -444,7 +501,7 @@ namespace migration {
       }
 
       if (field == "global_prep_cmd") {
-        if (auto commands = convert_global_prep(value, apollo, report)) {
+        if (auto commands = convert_global_prep(value, environment, report)) {
           return commands;
         }
       } else if (field == "keybindings") {
@@ -456,15 +513,13 @@ namespace migration {
           return modes;
         }
       } else if (in("adapter_name audio_sink capture dd_manual_refresh_rate dd_manual_resolution encoder external_ip output_name sunshine_name sw_preset sw_tune virtual_sink", field)) {
-        if (value.find_first_of("\r\n") == value.npos && !value.starts_with('[')) {
+        if (is_scalar_setting_value(value)) {
           return std::string {value};
         }
       } else if (in("always_send_scancodes amd_enforce_hrd amd_preanalysis amd_vbaq controller dd_config_revert_on_disconnect ds4_back_as_touchpad_click high_resolution_scrolling key_rightalt_to_key_win keyboard motion_as_ds4 mouse native_pen_touch notify_pre_releases nvenc_h264_cavlc nvenc_latency_over_power nvenc_opengl_vulkan_on_dxgi nvenc_realtime_hags nvenc_spatial_aq qsv_slow_hevc stream_audio system_tray touchpad_as_ds4 vaapi_strict_rc_buffer", field) || (!apollo && in("external_audio force_virtual_display fp16_sdr_gamma_encoded vaapi_blbrc virtualhid_randomize_mac", field))) {
-        if (in("true yes enable enabled on 1", value)) {
-          return "true";
-        }
-        if (in("false no disable disabled off 0", value)) {
-          return "false";
+        if (!value.empty() && is_scalar_setting_value(value)) {
+          // Both predecessors recognize exact true tokens, or any value containing '1'.
+          return in("true yes enable enabled on", value) || value.find('1') != value.npos ? "true" : "false";
         }
       } else if (field == "minimum_fps_target" || field == "key_repeat_frequency") {
         std::istringstream input {std::string {value}};
@@ -537,6 +592,7 @@ namespace migration {
     struct setting_value {
       std::string text;
       std::size_t consumed;
+      bool assigned = true;
     };
 
     std::optional<setting_value> read_setting_value(std::string_view bytes, bool allow_object) {
@@ -544,9 +600,19 @@ namespace migration {
         return std::min(text.find_first_of("\r\n"), text.size());
       };
       const auto first_line = end_of_line(bytes);
-      const auto first_value = trim(bytes.substr(0, first_line));
+      const auto option = bytes.substr(0, first_line);
+      const auto uncommented = option.substr(0, option.find('#'));
+      const auto last_non_space = uncommented.find_last_not_of(" \t");
+      const auto end_of_value = last_non_space == uncommented.npos ? 0 : last_non_space + 1;
+      const auto first_value_byte = std::min(uncommented.find_first_not_of(" \t"), end_of_value);
+      if (first_value_byte == first_line) {
+        return setting_value {{}, first_line, false};
+      }
+      const auto first_value = uncommented.substr(first_value_byte);
       if (!first_value.starts_with('[') && !(allow_object && first_value.starts_with('{'))) {
-        return setting_value {std::string {trim(first_value.substr(0, first_value.find('#')))}, first_line};
+        // The predecessor uses the trimmed line to locate the value. It then copies
+        // the original scalar bytes up to the comment or line ending.
+        return setting_value {std::string {first_value}, first_line};
       }
 
       const auto open = first_value.front();
@@ -555,7 +621,7 @@ namespace migration {
       std::size_t depth = 0;
       bool quoted = false;
       bool escaped = false;
-      for (auto i = static_cast<std::size_t>(first_value.data() - bytes.data()); i < bytes.size(); ++i) {
+      for (auto i = first_value_byte; i < bytes.size(); ++i) {
         const auto ch = bytes[i];
         if (!quoted && ch == '#') {
           i += end_of_line(bytes.substr(i)) - 1;
@@ -584,7 +650,7 @@ namespace migration {
       return std::nullopt;
     }
 
-    std::optional<std::string> convert_settings(std::string_view bytes, bool apollo, report_context report) {
+    std::optional<std::string> convert_settings(std::string_view bytes, apollo_environment environment, report_context report) {
       std::string output;
       std::set<std::string_view> seen;
       std::size_t line = 1;
@@ -613,11 +679,23 @@ namespace migration {
             return std::nullopt;
           }
           consumed = offset + value->consumed;
-          if (!seen.insert(field).second) {
-            // Both predecessor config parsers use the first occurrence in a file.
-            report.add(issue_code::duplicate_setting, field);
-          } else if (auto converted = convert_setting(field, value->text, apollo, report)) {
-            output.append(field).append(" = ").append(*converted).push_back('\n');
+          if (value->assigned) {
+            // Both predecessors use the first assignment their lexer recognizes.
+            if (!seen.insert(field).second) {
+              report.add(issue_code::duplicate_setting, field);
+            } else if (auto converted = convert_setting(field, value->text, environment, report)) {
+              output.append(field).append(" =");
+              // An immediate comment records an empty string in the destination lexer.
+              if (converted->empty()) {
+                output.push_back('#');
+              } else {
+                if (converted->find_first_not_of(" \t") != converted->npos) {
+                  output.push_back(' ');
+                }
+                output.append(*converted);
+              }
+              output.push_back('\n');
+            }
           }
         }
         const auto content = bytes.substr(0, consumed);
@@ -663,6 +741,8 @@ namespace migration {
       report_context {result.issues, document::input}.add(issue_code::missing_input);
       return result;
     }
+    const bool apollo = format == source_format::apollo;
+    bool scaled_apps = false;
     const auto convert = [&](const auto bytes, auto &output, document source, auto converter) {
       if (!bytes) {
         return;
@@ -673,11 +753,15 @@ namespace migration {
       } else if (bytes->find('\0') != bytes->npos) {
         report.add(issue_code::malformed_document);
       } else {
-        output = converter(without_bom(*bytes), format == source_format::apollo, report);
+        output = converter(without_bom(*bytes), report);
       }
     };
-    convert(settings, result.settings, document::settings, convert_settings);
-    convert(applications, result.applications, document::applications, convert_catalog);
+    convert(applications, result.applications, document::applications, [&](auto bytes, auto report) {
+      return convert_catalog(bytes, apollo, report, scaled_apps);
+    });
+    convert(settings, result.settings, document::settings, [&](auto bytes, auto report) {
+      return convert_settings(bytes, {apollo, scaled_apps}, report);
+    });
     result.ready = (!settings || result.settings.has_value()) && (!applications || result.applications.has_value());
     if (!result.ready) {
       result.settings.reset();

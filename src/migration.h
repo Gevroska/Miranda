@@ -36,6 +36,8 @@ namespace migration {
     security_setting,
     external_asset,
     predecessor_environment,
+    predecessor_fps,
+    predecessor_dimensions,
   };
 
   /**

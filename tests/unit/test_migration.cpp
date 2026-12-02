@@ -152,7 +152,7 @@ TEST(MigrationPreview, ConvertsSettingsAndReportsUnsupportedAndDuplicateFields) 
   EXPECT_FALSE(result.applications);
   const auto parsed = config::parse_config(*result.settings);
   EXPECT_EQ(parsed.size(), 7);
-  EXPECT_EQ(parsed.at("sunshine_name"), "My Host");
+  EXPECT_EQ(parsed.at("sunshine_name"), "My Host ");
   EXPECT_EQ(parsed.at("nvenc_preset"), "4");
   EXPECT_EQ(parsed.at("keyboard"), "false");
   EXPECT_EQ(parsed.at("keybindings"), "[16, 160, 17, 162]");
@@ -170,6 +170,89 @@ TEST(MigrationPreview, ConvertsSettingsAndReportsUnsupportedAndDuplicateFields) 
   EXPECT_TRUE(has_issue(result, document::settings, issue_code::security_setting, 17, "credentials_file"));
   EXPECT_TRUE(has_issue(result, document::settings, issue_code::unsupported_field, 18, "global_state_cmd"));
   EXPECT_TRUE(has_issue(result, document::settings, issue_code::unsupported_field, 19, "nvenc_intra_refresh"));
+}
+
+TEST(MigrationPreview, PreservesPredecessorScalarLexingAndFirstEffectiveAssignment) {
+  constexpr auto settings =
+    "keyboard=\r\n"
+    "keyboard = true # comment\r\n"
+    "controller = yes\t\r\n"
+    "mouse = 1 # comment\r\n"
+    "locale = fr # comment\r\n"
+    "locale = en\r\n"
+    "dd_configuration_option = ensure_primary\t\r\n"
+    "sunshine_name = [GameHost]\r\n"
+    "audio_sink=#empty\r\n"
+    "audio_sink = default\r\n"
+    "virtual_sink= \r\n"
+    "qsv_preset = fast\r\n"
+    "amd_quality = balanced\r\n"sv;
+  const auto original = config::parse_config(settings);
+  ASSERT_EQ(original.at("keyboard"), "true ");
+  ASSERT_EQ(original.at("controller"), "yes\t");
+  ASSERT_EQ(original.at("locale"), "fr ");
+  ASSERT_EQ(original.at("audio_sink"), "");
+  ASSERT_EQ(original.at("virtual_sink"), " ");
+
+  for (auto format : {source_format::apollo, source_format::sunshine}) {
+    const auto result = preview(format, settings, std::nullopt);
+    ASSERT_TRUE(result.ready);
+    ASSERT_TRUE(result.settings);
+    const auto parsed = config::parse_config(*result.settings);
+    EXPECT_EQ(parsed.at("keyboard"), "false");
+    EXPECT_EQ(parsed.at("controller"), "false");
+    EXPECT_EQ(parsed.at("mouse"), "true");
+    EXPECT_EQ(parsed.at("sunshine_name"), original.at("sunshine_name"));
+    EXPECT_EQ(parsed.at("audio_sink"), original.at("audio_sink"));
+    EXPECT_EQ(parsed.at("virtual_sink"), original.at("virtual_sink"));
+    EXPECT_FALSE(parsed.contains("locale"));
+    EXPECT_FALSE(parsed.contains("dd_configuration_option"));
+    EXPECT_TRUE(has_issue(result, document::settings, issue_code::invalid_value, 5, "locale"));
+    EXPECT_TRUE(has_issue(result, document::settings, issue_code::duplicate_setting, 6, "locale"));
+    EXPECT_TRUE(has_issue(result, document::settings, issue_code::invalid_value, 7, "dd_configuration_option"));
+    EXPECT_TRUE(has_issue(result, document::settings, issue_code::duplicate_setting, 10, "audio_sink"));
+    EXPECT_TRUE(has_issue(result, document::settings, issue_code::unsupported_field, 12, "qsv_preset"));
+    EXPECT_TRUE(has_issue(result, document::settings, issue_code::unsupported_field, 13, "amd_quality"));
+  }
+
+  const auto fallback = preview(source_format::sunshine, "keyboard=\nkeyboard=false\n"sv, std::nullopt);
+  ASSERT_TRUE(fallback.ready);
+  EXPECT_EQ(fallback.settings, "keyboard = false\n");
+  EXPECT_TRUE(fallback.issues.empty());
+}
+
+TEST(MigrationPreview, ReportsApolloCommandEnvironmentDifferencesWithoutChangingCommands) {
+  constexpr auto apps = R"json({"version":2,"apps":[
+    {"name":"Scaled","scale-factor":80,"cmd":"echo %SUNSHINE_CLIENT_FPS% %SUNSHINE_CLIENT_WIDTH%",
+     "prep-cmd":[{"do":"echo $env:sunshine_client_height"}],"detached":["echo ${SUNSHINE_CLIENT_FPS}"]},
+    {"name":"Unscaled","scale-factor":100,"cmd":"echo %SUNSHINE_CLIENT_WIDTH% %SUNSHINE_CLIENT_FPS_EXTRA%"}
+  ]})json"sv;
+  constexpr auto settings = R"conf(global_prep_cmd = [{"do":"echo %SUNSHINE_CLIENT_WIDTH%","undo":"echo %SUNSHINE_CLIENT_FPS%"}])conf"sv;
+  const auto result = preview(source_format::apollo, settings, apps);
+  ASSERT_TRUE(result.ready);
+  ASSERT_TRUE(result.applications);
+  ASSERT_TRUE(result.settings);
+  const auto catalog = proc::catalog::parse(*result.applications);
+  EXPECT_EQ(catalog["apps"][0]["cmd"], "echo %SUNSHINE_CLIENT_FPS% %SUNSHINE_CLIENT_WIDTH%");
+  EXPECT_EQ(catalog["apps"][0]["prep-cmd"][0]["do"], "echo $env:sunshine_client_height");
+  EXPECT_EQ(catalog["apps"][0]["detached"][0], "echo ${SUNSHINE_CLIENT_FPS}");
+  const auto parsed = config::parse_config(*result.settings);
+  const auto commands = proc::catalog::parse(parsed.at("global_prep_cmd"));
+  EXPECT_EQ(commands[0]["do"], "echo %SUNSHINE_CLIENT_WIDTH%");
+  EXPECT_EQ(commands[0]["undo"], "echo %SUNSHINE_CLIENT_FPS%");
+  EXPECT_TRUE(has_issue(result, document::applications, issue_code::predecessor_fps, 1, "cmd"));
+  EXPECT_TRUE(has_issue(result, document::applications, issue_code::predecessor_dimensions, 1, "cmd"));
+  EXPECT_TRUE(has_issue(result, document::applications, issue_code::predecessor_dimensions, 1, "prep-cmd[1].do"));
+  EXPECT_TRUE(has_issue(result, document::applications, issue_code::predecessor_fps, 1, "detached"));
+  EXPECT_TRUE(has_issue(result, document::settings, issue_code::predecessor_dimensions, 1, "global_prep_cmd[1].do"));
+  EXPECT_TRUE(has_issue(result, document::settings, issue_code::predecessor_fps, 1, "global_prep_cmd[1].undo"));
+  EXPECT_FALSE(has_issue(result, document::applications, issue_code::predecessor_fps, 2, "cmd"));
+  EXPECT_FALSE(has_issue(result, document::applications, issue_code::predecessor_dimensions, 2, "cmd"));
+
+  const auto sunshine = preview(source_format::sunshine, settings, apps);
+  ASSERT_TRUE(sunshine.ready);
+  EXPECT_FALSE(has_issue(sunshine, document::applications, issue_code::predecessor_fps, 1, "cmd"));
+  EXPECT_FALSE(has_issue(sunshine, document::settings, issue_code::predecessor_dimensions, 1, "global_prep_cmd[1].do"));
 }
 
 TEST(MigrationPreview, SerializesModeRemappingForTheRuntimeSettingsParser) {
