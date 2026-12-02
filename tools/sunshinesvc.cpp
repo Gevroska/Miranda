@@ -11,6 +11,7 @@
 
 // local includes
 #include "src/logging.h"
+#include "sunshinesvc_paths.h"
 
 // PROC_THREAD_ATTRIBUTE_JOB_LIST is currently missing from MinGW headers
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
@@ -145,15 +146,15 @@ HANDLE OpenLogFileHandle() {
   return CreateFileW(log_file_name.data(), GENERIC_WRITE, FILE_SHARE_READ, &security_attributes, CREATE_ALWAYS, 0, nullptr);
 }
 
-bool RunTerminationHelper(HANDLE console_token, DWORD pid) {
-  std::array<WCHAR, MAX_PATH> module_path;
-  GetModuleFileNameW(nullptr, module_path.data(), module_path.size());
-  std::wstring command;
-
-  command += L'"';
-  command += module_path.data();
-  command += L'"';
-  command += std::format(L" --terminate {}", pid);
+/**
+ * @brief Launch the service image as a detached helper to signal the Sunshine console.
+ * @param console_token Token for the console session running Sunshine.
+ * @param pid Process identifier of the running Sunshine process.
+ * @param paths The installed launcher image and working directory.
+ * @return True if the helper exited successfully.
+ */
+bool RunTerminationHelper(HANDLE console_token, DWORD pid, const sunshinesvc::launch_paths_t &paths) {
+  auto command = std::format(L"\"{}\" --terminate {}", paths.service_image, pid);
 
   STARTUPINFOW startup_info = {};
   startup_info.cb = sizeof(startup_info);
@@ -162,7 +163,7 @@ bool RunTerminationHelper(HANDLE console_token, DWORD pid) {
   // Execute ourselves as a detached process in the user session with the --terminate argument.
   // This will allow us to attach to Sunshine's console and send it a Ctrl-C event.
   PROCESS_INFORMATION process_info;
-  if (!CreateProcessAsUserW(console_token, module_path.data(), command.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, nullptr, nullptr, &startup_info, &process_info)) {
+  if (!CreateProcessAsUserW(console_token, paths.service_image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, nullptr, paths.working_directory.c_str(), &startup_info, &process_info)) {
     return false;
   }
 
@@ -186,9 +187,10 @@ bool RunTerminationHelper(HANDLE console_token, DWORD pid) {
  *
  * @param console_token Token for the console session running Sunshine.
  * @param process_info Handles and identifier of the running Sunshine process.
+ * @param paths The installed launcher image and working directory.
  */
-void TerminateSunshine(HANDLE console_token, const PROCESS_INFORMATION &process_info) {
-  if (!RunTerminationHelper(console_token, process_info.dwProcessId) || WaitForSingleObject(process_info.hProcess, 20000) != WAIT_OBJECT_0) {
+void TerminateSunshine(HANDLE console_token, const PROCESS_INFORMATION &process_info, const sunshinesvc::launch_paths_t &paths) {
+  if (!RunTerminationHelper(console_token, process_info.dwProcessId, paths) || WaitForSingleObject(process_info.hProcess, 20000) != WAIT_OBJECT_0) {
     TerminateProcess(process_info.hProcess, ERROR_PROCESS_ABORTED);
   }
 }
@@ -214,6 +216,14 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
   service_status.dwCheckPoint = 0;
   service_status.dwCurrentState = SERVICE_START_PENDING;
   SetServiceStatus(service_status_handle, &service_status);
+
+  sunshinesvc::launch_paths_t paths;
+  if (const auto error = sunshinesvc::read_launch_paths(paths); error != ERROR_SUCCESS) {
+    service_status.dwWin32ExitCode = error;
+    service_status.dwCurrentState = SERVICE_STOPPED;
+    SetServiceStatus(service_status_handle, &service_status);
+    return;
+  }
 
   // Create a manual-reset stop event
   stop_event = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -294,8 +304,9 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
     // Start Sunshine.exe inside our job object
     UpdateProcThreadAttribute(startup_info.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &job_handle, sizeof(job_handle), nullptr, nullptr);
 
+    auto command = std::format(L"\"{}\"", paths.application);
     PROCESS_INFORMATION process_info;
-    if (!CreateProcessAsUserW(console_token, L"Sunshine.exe", nullptr, nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, (LPSTARTUPINFOW) &startup_info, &process_info)) {
+    if (!CreateProcessAsUserW(console_token, paths.application.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, paths.working_directory.c_str(), (LPSTARTUPINFOW) &startup_info, &process_info)) {
       CloseHandle(console_token);
       CloseHandle(job_handle);
       continue;
@@ -315,7 +326,7 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
           // Fall-through to terminate Sunshine.exe and start it again.
         case WAIT_OBJECT_0:
           // The service is shutting down, so try to gracefully terminate Sunshine.exe.
-          TerminateSunshine(console_token, process_info);
+          TerminateSunshine(console_token, process_info, paths);
           still_running = false;
           break;
 
@@ -333,7 +344,7 @@ VOID WINAPI ServiceMain(DWORD, LPTSTR *) {
         default:
           // Stop the service rather than orphaning Sunshine after an unexpected wait failure.
           SetEvent(stop_event);
-          TerminateSunshine(console_token, process_info);
+          TerminateSunshine(console_token, process_info, paths);
           still_running = false;
           break;
       }
@@ -372,21 +383,6 @@ int main(int argc, char *argv[]) {
   // Check if this is a reinvocation of ourselves to send Ctrl-C to Sunshine.exe
   if (argc == 3 && strcmp(argv[1], "--terminate") == 0) {
     return DoGracefulTermination(atol(argv[2]));
-  }
-
-  // By default, services have their current directory set to %SYSTEMROOT%\System32.
-  // We want to use the directory where Sunshine.exe is located instead of system32.
-  // This requires stripping off 2 path components: the file name and the last folder
-  std::array<WCHAR, MAX_PATH> module_path;
-  GetModuleFileNameW(nullptr, module_path.data(), module_path.size());
-  for (auto i = 0; i < 2; i++) {
-    auto last_sep = wcsrchr(module_path.data(), '\\');
-    if (last_sep) {
-      *last_sep = 0;
-    }
-  }
-  if (!SetCurrentDirectoryW(module_path.data())) {
-    return GetLastError();
   }
 
   // Trigger our ServiceMain()
