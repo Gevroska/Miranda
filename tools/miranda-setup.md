@@ -12,7 +12,9 @@ Select `apollo` or `sunshine` explicitly. Supply `--settings`, `--apps`, or both
 
 The command writes one schema-versioned JSON object to stdout. `coverage` describes the selection and has the values `none`, `partial` or `complete`. A partial preview covers one document. Complete coverage means the caller selected both documents. Only `status: "preview_ready"` indicates that the selected inputs passed preview. Publication is a separate operation that requires both reviewed candidates and an eligible destination.
 
-Diagnostics contain a `document`, a stable `code`, an optional one-based source `position` and an optional fixed `field` label. A settings position is a line number. An application position is a catalog row number. Unknown source-controlled field names are withheld. The rejection reason for each failed document appears first with `blocking: true`. The report includes up to 100 diagnostics and sets `diagnostics_truncated` when more were available. Stdout carries status and diagnostics only.
+A complete successful preview returns `candidate_sha256`, the lowercase SHA-256 identity of its exact converted settings and application catalog. The hash covers the UTF-8 domain string `Miranda migration candidate v1`, then each document in settings and application order. An unsigned eight-byte little-endian length prefixes each document. A later installer operation can compare this identity with a separately confirmed preview before publication.
+
+Diagnostics contain a `document`, a stable `code`, an optional one-based source `position` and an optional fixed `field` label. A settings position is a line number. An application position is a catalog row number. Unknown source-controlled field names are withheld. The rejection reason for each failed document appears first with `blocking: true`. The report includes up to 100 diagnostics and sets `diagnostics_truncated` when more were available. Stdout carries the status, diagnostics, and complete candidate identity.
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |

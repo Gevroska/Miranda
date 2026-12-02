@@ -5,18 +5,28 @@
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 // lib includes
 #include <nlohmann/json.hpp>
+
+// platform includes
+// clang-format off
+#include <Windows.h>
+#include <bcrypt.h>
+// clang-format on
 
 // local includes
 #include "src/migration.h"
@@ -37,6 +47,57 @@ namespace {
     std::optional<fs::path> settings;
     std::optional<fs::path> apps;
   };
+
+  std::string candidate_sha256(std::string_view settings, std::string_view apps) {
+    struct handles_t {
+      BCRYPT_ALG_HANDLE algorithm = nullptr;
+      BCRYPT_HASH_HANDLE hash = nullptr;
+
+      ~handles_t() {
+        if (hash) {
+          BCryptDestroyHash(hash);
+        }
+        if (algorithm) {
+          BCryptCloseAlgorithmProvider(algorithm, 0);
+        }
+      }
+    } handles;
+
+    if (BCryptOpenAlgorithmProvider(&handles.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 || BCryptCreateHash(handles.algorithm, &handles.hash, nullptr, 0, nullptr, 0, 0) < 0) {
+      throw std::runtime_error {"Could not initialize migration SHA-256"};
+    }
+
+    const auto append = [&](const void *bytes, std::size_t count) {
+      if (count > (std::numeric_limits<ULONG>::max)() || (count != 0 && BCryptHashData(handles.hash, static_cast<PUCHAR>(const_cast<void *>(bytes)), static_cast<ULONG>(count), 0) < 0)) {
+        throw std::runtime_error {"Could not hash migration data"};
+      }
+    };
+    constexpr std::string_view domain {"Miranda migration candidate v1"};
+    append(domain.data(), domain.size());
+    for (auto document : {settings, apps}) {
+      std::array<std::uint8_t, sizeof(std::uint64_t)> length {};
+      auto remaining = static_cast<std::uint64_t>(document.size());
+      for (auto &byte : length) {
+        byte = static_cast<std::uint8_t>(remaining);
+        remaining >>= 8;
+      }
+      append(length.data(), length.size());
+      append(document.data(), document.size());
+    }
+
+    std::array<UCHAR, 32> digest {};
+    if (BCryptFinishHash(handles.hash, digest.data(), digest.size(), 0) < 0) {
+      throw std::runtime_error {"Could not finalize migration SHA-256"};
+    }
+    constexpr std::string_view hex {"0123456789abcdef"};
+    std::string result;
+    result.reserve(digest.size() * 2);
+    for (auto byte : digest) {
+      result += hex[byte >> 4];
+      result += hex[byte & 0x0F];
+    }
+    return result;
+  }
 
   std::optional<fs::path> source_path(std::wstring_view input) {
     constexpr std::size_t max_path_units = 32000;
@@ -285,6 +346,9 @@ int wmain(int argc, wchar_t *argv[]) {
     const auto preview = migration::read_preview(*input->format, input->settings, input->apps);
     auto output = response(preview.ready ? "preview_ready" : "source_rejected", *input);
     append_diagnostics(output, preview);
+    if (preview.ready && preview.settings && preview.applications) {
+      output["candidate_sha256"] = candidate_sha256(*preview.settings, *preview.applications);
+    }
     return write_response(output.dump(), preview.ready ? exit_code::ready : exit_code::source_rejected);
   } catch (const std::exception &) {
     // Keep exception text out of redirected installer diagnostics.

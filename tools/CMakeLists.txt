@@ -54,7 +54,7 @@ add_executable(miranda-setup
         "${CMAKE_SOURCE_DIR}/src/migration.cpp"
 )
 target_include_directories(miranda-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(miranda-setup PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(miranda-setup PRIVATE bcrypt nlohmann_json::nlohmann_json)
 target_compile_options(miranda-setup PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
 target_link_options(miranda-setup PRIVATE -municode)
 set_property(SOURCE miranda_setup.rc PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/miranda_setup.manifest")
