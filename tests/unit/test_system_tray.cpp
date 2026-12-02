@@ -428,7 +428,7 @@ TEST_F(SystemTrayTest, PromptsForUnsetGamepadDriverEvenWhenLicensed) {
   EXPECT_STREQ(tray_data.notification_title, "Choose a Gamepad Backend");
   EXPECT_STREQ(
     tray_data.notification_text,
-    "Choose a gamepad backend in Input settings. Nonary supports Xbox Series and Switch Pro with its driver installed."
+    "Choose a gamepad backend in Input settings. Nonary supports Xbox Series, Switch Pro and PlayStation profiles with its driver installed."
   );
   EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
   EXPECT_NE(tray_data.notification_cb, nullptr);
