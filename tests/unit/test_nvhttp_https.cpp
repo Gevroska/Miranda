@@ -1114,8 +1114,13 @@ namespace {
     EXPECT_EQ(reads, 0U);
 
     const auto other = connect_client(&credentials_a);
-    send(*other, "GET /identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 1);
+    auto legacy_request = request("close");
+    legacy_request.insert(legacy_request.size() - 2, "Transfer-Encoding: chunked\r\n");
+    legacy_request.append("3\r\nabc\r\n0\r\n\r\n");
+    send(*other, std::move(legacy_request), 1);
     EXPECT_EQ(read_response(*other), uuid_a);
+    ASSERT_EQ(requests.size(), 1U);
+    EXPECT_EQ(requests.front()->content.string(), "abc");
   }
 
   TEST_F(ClipboardHttpsTest, UnsupportedBackendReturnsHttpError) {
