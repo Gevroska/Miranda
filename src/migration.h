@@ -106,6 +106,7 @@ namespace migration {
     rollback_changed,  ///< An exact import could not be verified and remains at the destination.
     withdrawal_failed,  ///< The no-replace withdrawal did not succeed.
     reconciliation_required,  ///< A withdrawn sibling remains for inspection.
+    published_without_rollback,  ///< The published import remains at the destination for reconciliation.
   };
 
   struct stage_result;
@@ -134,8 +135,9 @@ namespace migration {
 
     /**
      * @brief Publish and retain the live rollback authority for this installer transaction.
-     * @details A committed result makes the import visible. Release this object on package success.
-     * If the published entries cannot be verified, a later rollback reports rollback_changed.
+     * @details A committed result makes the import visible and retains rollback authority.
+     * If the published entries cannot be verified, published_without_rollback leaves the data in
+     * place and requires caller reconciliation. Release this object on package success.
      * Rollback authority is process-local and cannot be recovered from a path or after interruption.
      */
     import_status publish_for_installer();
@@ -175,6 +177,9 @@ namespace migration {
 
     /** @brief Observe the final no-replace rename boundary on the current thread. */
     void set_import_publish_hook(void (*hook)(const std::filesystem::path &));
+
+    /** @brief Observe publication before installer rollback verification on the current thread. */
+    void set_import_published_hook(void (*hook)(const std::filesystem::path &));
 
     /** @brief Observe withdrawal before cleanup or restoration on the current thread. */
     void set_import_withdraw_hook(void (*hook)(const std::filesystem::path &, const std::filesystem::path &));

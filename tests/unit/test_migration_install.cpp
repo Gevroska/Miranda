@@ -53,6 +53,50 @@ namespace {
     return ERROR_SUCCESS;
   }
 
+  class scoped_subst_drive {
+    std::wstring device;
+    std::wstring target;
+
+  public:
+    explicit scoped_subst_drive(const fs::path &root):
+        target {L"\\??\\" + root.native()} {
+      std::ranges::replace(target, L'/', L'\\');
+      const auto drives = GetLogicalDrives();
+      if (!drives) {
+        return;
+      }
+      for (wchar_t letter = L'Z'; letter >= L'D'; --letter) {
+        if (drives & (1UL << (letter - L'A'))) {
+          continue;
+        }
+        std::wstring candidate {letter, L':'};
+        std::array<wchar_t, MAX_PATH> existing {};
+        if (!QueryDosDeviceW(candidate.c_str(), existing.data(), existing.size()) && GetLastError() == ERROR_FILE_NOT_FOUND && DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM, candidate.c_str(), target.c_str())) {
+          device = std::move(candidate);
+          return;
+        }
+      }
+    }
+
+    ~scoped_subst_drive() {
+      if (!device.empty()) {
+        EXPECT_TRUE(DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM, device.c_str(), target.c_str()));
+        std::array<wchar_t, MAX_PATH> existing {};
+        const auto mapping = QueryDosDeviceW(device.c_str(), existing.data(), existing.size());
+        const auto error = GetLastError();
+        EXPECT_EQ(mapping, 0);
+        EXPECT_EQ(error, ERROR_FILE_NOT_FOUND);
+      }
+    }
+
+    scoped_subst_drive(const scoped_subst_drive &) = delete;
+    scoped_subst_drive &operator=(const scoped_subst_drive &) = delete;
+
+    fs::path root() const {
+      return device.empty() ? fs::path {} : fs::path {device + L'\\'};
+    }
+  };
+
   bool create_test_junction(const fs::path &alias, const fs::path &target) {
     auto print_name = target.native();
     std::ranges::replace(print_name, L'/', L'\\');
@@ -97,6 +141,7 @@ namespace {
   protected:
     fs::path root;
     fs::path destination;
+    static inline thread_local HANDLE publication_reader = INVALID_HANDLE_VALUE;
 
     void SetUp() override {
       BaseTest::SetUp();
@@ -109,11 +154,20 @@ namespace {
     void TearDown() override {
       migration::test_support::set_apps_write_hook(nullptr);
       migration::test_support::set_import_publish_hook(nullptr);
+      migration::test_support::set_import_published_hook(nullptr);
       migration::test_support::set_import_withdraw_hook(nullptr);
+      close_publication_reader();
       std::error_code error;
       fs::remove_all(root, error);
       EXPECT_FALSE(error);
       BaseTest::TearDown();
+    }
+
+    void close_publication_reader() {
+      if (publication_reader != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(CloseHandle(publication_reader));
+        publication_reader = INVALID_HANDLE_VALUE;
+      }
     }
 
     preview_result candidate() const {
@@ -229,6 +283,26 @@ TEST_F(MigrationInstall, ReleasingLiveAuthorityPreservesThePublishedImport) {
   EXPECT_EQ(stage_import(candidate(), destination).status, import_status::destination_exists);
   EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
   EXPECT_TRUE(fs::exists(destination / "apps.json"));
+  EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, PublishedImportWithAConflictingReaderRequiresReconciliation) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  test_support::set_import_published_hook([](const fs::path &final) {
+    const auto path = final / "apps.json";
+    publication_reader = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    EXPECT_NE(publication_reader, INVALID_HANDLE_VALUE);
+  });
+
+  EXPECT_EQ(staged.transaction->publish_for_installer(), import_status::published_without_rollback);
+  EXPECT_NE(publication_reader, INVALID_HANDLE_VALUE);
+  close_publication_reader();
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
+  EXPECT_EQ(staged.transaction->abandon(), import_status::inactive);
+  EXPECT_EQ(staged.transaction->publish_for_installer(), import_status::inactive);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
+  EXPECT_EQ(proc::catalog::parse(read_bytes(destination / "apps.json")).at("apps").size(), 0);
   EXPECT_EQ(count_import_directories(), 0);
 }
 
@@ -506,5 +580,37 @@ TEST_F(MigrationInstall, RefusesReparseAncestorsAndExistingReparseDestinations) 
   EXPECT_TRUE(fs::is_empty(ordinary));
   EXPECT_TRUE(RemoveDirectoryW(alias.c_str()));
   EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, RejectsADriveAliasThatWouldSkipVolumeAncestry) {
+  const scoped_subst_drive alias {root};
+  const auto drive_root = alias.root();
+  if (drive_root.empty()) {
+    GTEST_SKIP() << "The fixture could not create an unused DOS drive alias";
+  }
+  ASSERT_EQ(GetDriveTypeW(drive_root.c_str()), DRIVE_FIXED);
+  const auto directory_info = [](const fs::path &directory) {
+    BY_HANDLE_FILE_INFORMATION info {};
+    constexpr auto access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+    constexpr auto flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    const auto handle = CreateFileW(directory.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, flags, nullptr);
+    EXPECT_NE(handle, INVALID_HANDLE_VALUE);
+    if (handle != INVALID_HANDLE_VALUE) {
+      EXPECT_TRUE(GetFileInformationByHandle(handle, &info));
+      EXPECT_TRUE(CloseHandle(handle));
+    }
+    return info;
+  };
+  const auto aliased = directory_info(L"\\\\?\\" + drive_root.native());
+  const auto actual = directory_info(root);
+  EXPECT_EQ(aliased.dwVolumeSerialNumber, actual.dwVolumeSerialNumber);
+  EXPECT_EQ(aliased.nFileIndexHigh, actual.nFileIndexHigh);
+  EXPECT_EQ(aliased.nFileIndexLow, actual.nFileIndexLow);
+
+  EXPECT_EQ(stage_import(candidate(), drive_root / "config").status, import_status::unsupported_storage);
+  EXPECT_TRUE(fs::is_empty(root));
+  auto direct = stage_import(candidate(), destination);
+  ASSERT_EQ(direct.status, import_status::staged);
+  EXPECT_EQ(direct.transaction->abandon(), import_status::abandoned);
 }
 #endif

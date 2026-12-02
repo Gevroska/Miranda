@@ -102,6 +102,22 @@ namespace migration {
       return info;
     }
 
+    bool fixed_ntfs_volume_root(const native_handle &handle) {
+      // A drive alias can resolve directly to a directory below the volume root.
+      // Query the opened object's volume-relative name before walking its children.
+      FILE_NAME_INFO name {};
+      if (!plain_identity(handle, true) || !GetFileInformationByHandleEx(handle.value, FileNameInfo, &name, sizeof(name)) || name.FileNameLength != sizeof(wchar_t) || name.FileName[0] != L'\\') {
+        return false;
+      }
+
+      std::array<wchar_t, MAX_PATH> volume_path {};
+      const auto length = GetFinalPathNameByHandleW(handle.value, volume_path.data(), volume_path.size(), FILE_NAME_OPENED | VOLUME_NAME_GUID);
+      std::array<wchar_t, 16> filesystem {};
+      return length && length < volume_path.size() && GetDriveTypeW(volume_path.data()) == DRIVE_FIXED &&
+             GetVolumeInformationByHandleW(handle.value, nullptr, 0, nullptr, nullptr, nullptr, filesystem.data(), filesystem.size()) &&
+             std::wstring_view {filesystem.data()} == L"NTFS";
+    }
+
     bool same_identity(const native_identity &first, const native_identity &second) {
       return first.dwVolumeSerialNumber == second.dwVolumeSerialNumber && first.nFileIndexHigh == second.nFileIndexHigh && first.nFileIndexLow == second.nFileIndexLow;
     }
@@ -326,6 +342,7 @@ namespace migration {
   #ifdef SUNSHINE_TESTS
     thread_local bool (*apps_write_hook)(const fs::path &) = nullptr;
     thread_local void (*import_publish_hook)(const fs::path &) = nullptr;
+    thread_local void (*import_published_hook)(const fs::path &) = nullptr;
     thread_local void (*import_withdraw_hook)(const fs::path &, const fs::path &) = nullptr;
   #endif
   }  // namespace
@@ -365,7 +382,7 @@ namespace migration {
         return false;
       }
       const auto root = normalized.root_name().native();
-      if (root.size() != 2 || root[1] != L':' || GetDriveTypeW(normalized.root_path().c_str()) != DRIVE_FIXED) {
+      if (root.size() != 2 || root[1] != L':') {
         return false;
       }
       const auto root_path = fs::path {L"\\\\?\\" + normalized.root_path().native()};
@@ -379,9 +396,11 @@ namespace migration {
         return true;
       };
       // FILE_LIST_DIRECTORY participates in sharing, so a held directory cannot be opened for DELETE.
-      if (!normal_component(last->native()) || !hold(native_handle {CreateFileW(root_path.c_str(), directory_access, directory_share, nullptr, OPEN_EXISTING, open_directory, nullptr)})) {
+      native_handle volume_root {CreateFileW(root_path.c_str(), directory_access, directory_share, nullptr, OPEN_EXISTING, open_directory, nullptr)};
+      if (!normal_component(last->native()) || !fixed_ntfs_volume_root(volume_root)) {
         return false;
       }
+      parent_chain.push_back(std::move(volume_root));
       for (auto item = tail.begin(); item != last; ++item) {
         if (!normal_component(item->native())) {
           return false;
@@ -389,10 +408,6 @@ namespace migration {
         if (!hold(open_child(parent(), *item, directory_access, directory_share, FILE_OPEN, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT))) {
           return false;
         }
-      }
-      std::array<wchar_t, 16> volume {};
-      if (!GetVolumeInformationByHandleW(parent().value, nullptr, 0, nullptr, nullptr, nullptr, volume.data(), static_cast<DWORD>(volume.size())) || std::wstring_view {volume.data()} != L"NTFS") {
-        return false;
       }
       destination = normalized;
       destination_leaf = *last;
@@ -487,12 +502,22 @@ namespace migration {
     stage.published = true;
     if (retain_for_rollback) {
       try {
+  #ifdef SUNSHINE_TESTS
+        if (import_published_hook) {
+          import_published_hook(stage.destination);
+        }
+  #endif
         staged_file settings;
         staged_file apps;
         stage.published_snapshot = stage.inspect_import(stage.destination_leaf, settings, apps);
       } catch (const std::exception &) {
         // The publish succeeded. Any failure to observe it leaves rollback unarmed.
       }
+      if (stage.published_snapshot) {
+        return import_status::committed;
+      }
+      data.reset();
+      return import_status::published_without_rollback;
     } else {
       data.reset();
     }
@@ -614,6 +639,10 @@ namespace migration {
 
     void set_import_publish_hook(void (*hook)(const std::filesystem::path &)) {
       import_publish_hook = hook;
+    }
+
+    void set_import_published_hook(void (*hook)(const std::filesystem::path &)) {
+      import_published_hook = hook;
     }
 
     void set_import_withdraw_hook(void (*hook)(const std::filesystem::path &, const std::filesystem::path &)) {
