@@ -14,6 +14,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <string>
 
 // local includes
 #include "capture_source.h"
@@ -264,6 +265,36 @@ namespace rtsp_stream {
    * @return Explicit success, denied, busy or preparation-failure status.
    */
   int prepare_launch(std::shared_ptr<launch_session_t> launch_session, std::function<int()> prepare, std::function<void()> rollback = {});
+
+  /** @brief Result of an authenticated host application launch. */
+  enum class host_launch_result_e {
+    launched,  ///< The configured application was started.
+    already_running,  ///< The same live catalog application is already active.
+    invalid_selector,  ///< The selector is not an ordinary application UUID.
+    not_found,  ///< No live catalog application matches the UUID.
+    conflict,  ///< Another application, source or client admission occupies the host.
+    busy,  ///< The owner is unavailable or another operation is in flight.
+    display_unavailable,  ///< The launch requires display preparation outside the host-only path.
+    failed,  ///< The catalog or configured process could not be opened.
+    cancelled  ///< Stop or shutdown won before the launch was committed.
+  };
+
+  /**
+   * @brief Order a catalog application launch for an already authenticated host administrator.
+   * @param catalog_file Authoritative application catalog.
+   * @param app_uuid Ordinary configured application UUID.
+   * @return Launch result after the process lane and any rollback have drained.
+   * @note Call from outside the owner and process worker. This creates no client reservation.
+   */
+  host_launch_result_e launch_host_app(std::string catalog_file, std::string app_uuid);
+
+  /**
+   * @brief Submit an authenticated host launch without waiting for the owner or process worker.
+   * @param catalog_file Authoritative application catalog.
+   * @param app_uuid Ordinary configured application UUID.
+   * @param complete Nonblocking callback called exactly once, inline on immediate rejection or by the owner.
+   */
+  void launch_host_app_async(std::string catalog_file, std::string app_uuid, std::function<void(host_launch_result_e)> complete);
 
   /**
    * @brief Run a protected operation at the same ordering point as admissions and revocations.

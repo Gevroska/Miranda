@@ -25,6 +25,16 @@
  */
 #define WEB_DIR SUNSHINE_ASSETS_DIR "/web/"
 
+namespace platf {
+  class deinit_t;
+}
+
+#ifdef SUNSHINE_TESTS
+namespace rtsp_stream {
+  enum class host_launch_result_e;
+}
+#endif
+
 namespace confighttp {
   constexpr auto PORT_HTTPS = 1;  ///< GameStream port offset for port https.
 
@@ -37,10 +47,11 @@ namespace confighttp {
   void start();
 
   /**
-   * @brief Register the application catalog and cover routes on the configuration HTTPS listener.
+   * @brief Register the application catalog, host launch and cover routes on the single-threaded configuration HTTPS listener.
    * @param server The configuration HTTPS server.
+   * @return A guard to release pending responses after stopping and joining the listener, before server destruction.
    */
-  void configure_app_catalog_routes(https_server_t &server);
+  std::unique_ptr<platf::deinit_t> configure_app_catalog_routes(https_server_t &server);
   void print_req(const req_https_t &request);
   void send_response(const resp_https_t &response, const nlohmann::json &output_tree);
   void send_unauthorized(const resp_https_t &response, const req_https_t &request);
@@ -202,6 +213,17 @@ namespace confighttp {
   void resetPortalToken(const resp_https_t &response, const req_https_t &request);
 
 #ifdef SUNSHINE_TESTS
+  using host_launch_completion_t = std::function<void(rtsp_stream::host_launch_result_e)>;  ///< Owner result callback.
+  using test_host_launcher_t = std::function<void(std::string, std::string, host_launch_completion_t)>;  ///< Test implementation of owner dispatch.
+
+  /**
+   * @brief Register the same application routes with a deterministic launcher on an isolated test listener.
+   * @param server The test configuration HTTPS server.
+   * @param launch_app The test launcher taking the catalog path, canonical application UUID and completion.
+   * @return A guard to release pending responses after stopping and joining the listener, before server destruction.
+   */
+  std::unique_ptr<platf::deinit_t> configure_app_catalog_routes_for_testing(https_server_t &server, test_host_launcher_t launch_app);
+
   /**
    * @brief Replace native permission statuses for deterministic HTTP tests.
    *

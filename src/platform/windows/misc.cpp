@@ -13,6 +13,7 @@
 #endif
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <filesystem>
@@ -396,24 +397,9 @@ namespace platf {
     return userToken;
   }
 
-  /**
-   * @brief Merge user environment variables into a Windows environment block.
-   *
-   * Existing variable names retain their spelling when matched case-insensitively.
-   *
-   * @param env Environment variables for the child process.
-   * @param shell_token Shell token.
-   * @return True when the user environment block was merged into `env`.
-   */
-  bool merge_user_environment_block(bp::environment &env, HANDLE shell_token) {
-    // Get the target user's environment block
-    PVOID env_block;
-    if (!CreateEnvironmentBlock(&env_block, shell_token, FALSE)) {
-      return false;
-    }
-
-    // Parse the environment block and populate env
-    for (auto c = (PWCHAR) env_block; *c != UNICODE_NULL; c += wcslen(c) + 1) {
+  /** @brief Apply Windows profile values while retaining the spelling of existing keys. */
+  static void merge_user_environment_entries(bp::environment &env, const wchar_t *block, std::span<const std::string_view> preserved_environment) {
+    for (auto c = block; *c != UNICODE_NULL; c += wcslen(c) + 1) {
       // Environment variable entries end with a null-terminator, so std::wstring() will get an entire entry.
       std::string env_tuple = utf_utils::to_utf8(std::wstring {c});
       std::string env_name = env_tuple.substr(0, env_tuple.find('='));
@@ -424,6 +410,11 @@ namespace platf {
             return boost::iequals(e.get_name(), env_name);
           });
           itr != env.end()) {
+        if (std::ranges::any_of(preserved_environment, [&](const auto key) {
+              return boost::iequals(key, env_name);
+            })) {
+          continue;
+        }
         // Use this existing name if it is already present to ensure we merge properly
         env_name = itr->get_name();
       }
@@ -436,8 +427,26 @@ namespace platf {
         env[env_name] = env_val;
       }
     }
+  }
 
-    DestroyEnvironmentBlock(env_block);
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    void merge_user_environment_entries(bp::environment &env, const wchar_t *block, std::span<const std::string_view> preserved_environment) {
+      platf::merge_user_environment_entries(env, block, preserved_environment);
+    }
+  }  // namespace test_support
+#endif
+
+  /** @brief Read and merge the specified profile's Windows environment without retaining the native block. */
+  static bool merge_user_environment_block(bp::environment &env, HANDLE shell_token, std::span<const std::string_view> preserved_environment) {
+    PVOID env_block;
+    if (!CreateEnvironmentBlock(&env_block, shell_token, FALSE)) {
+      return false;
+    }
+    const auto release_block = util::fail_guard([env_block]() {
+      DestroyEnvironmentBlock(env_block);
+    });
+    merge_user_environment_entries(env, static_cast<const wchar_t *>(env_block), preserved_environment);
     return true;
   }
 
@@ -567,7 +576,7 @@ namespace platf {
    * @param native_error Error captured immediately after a failed native creation call.
    * @return A `bp::child` object representing the new process, or an empty `bp::child` object if the launch failed.
    */
-  bp::child create_boost_child_from_results(bool process_launched, const std::string &cmd, std::error_code &ec, PROCESS_INFORMATION &process_info, DWORD native_error) {
+  bp::child create_boost_child_from_results(bool process_launched, const std::string &cmd, std::error_code &ec, PROCESS_INFORMATION &process_info, DWORD native_error, bool retain_created_process) {
     // Use RAII to ensure the process is closed when we're done with it, even if there was an error.
     auto close_process_handles = util::fail_guard([process_launched, process_info]() {
       if (process_launched) {
@@ -582,6 +591,23 @@ namespace platf {
     }
 
     if (process_launched) {
+      if (retain_created_process) {
+        // Keep the actual child from CreateProcess for pending admin launch rollback. Opening
+        // it again is unnecessary and can fail when the new process has restricted access.
+        auto on_error = util::fail_guard([&]() {
+          if (TerminateProcess(process_info.hProcess, EXIT_FAILURE)) {
+            WaitForSingleObject(process_info.hProcess, INFINITE);
+          }
+        });
+        const auto status = std::make_shared<std::atomic<int>>(STILL_ACTIVE);
+        BOOST_LOG(info) << cmd << " running with PID "sv << process_info.dwProcessId;
+        bp::child::child_handle native {boost::winapi::PROCESS_INFORMATION_ {process_info.hProcess, nullptr, process_info.dwProcessId, process_info.dwThreadId}};
+        CloseHandle(process_info.hThread);
+        close_process_handles.disable();
+        auto child = bp::child {std::move(native), status};
+        on_error.disable();
+        return child;
+      }
       // If the launch was successful, create a new bp::child object representing the new process
       auto child = bp::child((bp::pid_t) process_info.dwProcessId);
       BOOST_LOG(info) << cmd << " running with PID "sv << child.id();
@@ -1023,7 +1049,7 @@ namespace platf {
    * @param group A pointer to a `bp::group` object to which the new process should belong (may be `nullptr`).
    * @return A `bp::child` object representing the new process, or an empty `bp::child` object if the launch fails.
    */
-  bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
+  bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group, std::span<const std::string_view> preserved_environment) {
     std::wstring start_dir = utf_utils::from_utf8(working_dir.string());
     HANDLE job = group ? group->native_handle() : nullptr;
     STARTUPINFOEXW startup_info = create_startup_info(file, job ? &job : nullptr, ec);
@@ -1106,7 +1132,7 @@ namespace platf {
       });
 
       // Populate env with user-specific environment variables
-      if (!merge_user_environment_block(cloned_env, user_token)) {
+      if (!merge_user_environment_block(cloned_env, user_token, preserved_environment)) {
         ec = std::make_error_code(std::errc::not_enough_memory);
         return bp::child();
       }
@@ -1133,7 +1159,7 @@ namespace platf {
       });
 
       // Populate env with user-specific environment variables
-      if (!merge_user_environment_block(cloned_env, process_token)) {
+      if (!merge_user_environment_block(cloned_env, process_token, preserved_environment)) {
         ec = std::make_error_code(std::errc::not_enough_memory);
         return bp::child();
       }
@@ -1161,7 +1187,11 @@ namespace platf {
 #endif
 
     // Use the results of the launch to create a bp::child object
-    return create_boost_child_from_results(ret, cmd, ec, process_info, native_error);
+    return create_boost_child_from_results(ret, cmd, ec, process_info, native_error, !preserved_environment.empty());
+  }
+
+  bp::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const bp::environment &env, FILE *file, std::error_code &ec, bp::group *group) {
+    return run_command(elevated, interactive, cmd, working_dir, env, file, ec, group, {});
   }
 
   /**

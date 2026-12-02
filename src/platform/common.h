@@ -10,6 +10,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 
 // lib includes
@@ -972,6 +973,17 @@ namespace platf {
    * @return Child process handle for the launched command.
    */
   boost::process::v1::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const boost::process::v1::environment &env, FILE *file, std::error_code &ec, boost::process::v1::group *group);
+
+#ifdef _WIN32
+  /** @brief Launch with explicit environment keys preserved through the Windows profile merge and retain the actual creation handle. */
+  boost::process::v1::child run_command(bool elevated, bool interactive, const std::string &cmd, boost::filesystem::path &working_dir, const boost::process::v1::environment &env, FILE *file, std::error_code &ec, boost::process::v1::group *group, std::span<const std::string_view> preserved_environment);
+  #ifdef SUNSHINE_TESTS
+  namespace test_support {
+    /** @brief Merge a synthetic native user block through the production Windows launch merge. */
+    void merge_user_environment_entries(boost::process::v1::environment &env, const wchar_t *block, std::span<const std::string_view> preserved_environment = {});
+  }  // namespace test_support
+  #endif
+#endif
 
   /**
    * @brief Enumerates supported thread priority options.

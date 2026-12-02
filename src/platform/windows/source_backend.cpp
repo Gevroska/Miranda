@@ -97,15 +97,15 @@ namespace platf::source_backend {
       };
     }
 
-    std::optional<bool> checked_availability(const display_device::WinApiLayerInterface &api) {
-      const auto queried = api.queryDisplayConfig(display_device::QueryType::All);
+    std::optional<bool> checked_availability(const display_device::WinApiLayerInterface &api, display_device::QueryType query) {
+      const auto queried = api.queryDisplayConfig(query);
       if (!queried) {
         return std::nullopt;
       }
       // A successful empty Windows path query proves the empty baseline. Inactive but available
       // targets still permit ordinary native configuration; missing active selectors are errors.
       for (const auto &path : queried->m_paths) {
-        if (!path.targetInfo.targetAvailable) {
+        if (!path.targetInfo.targetAvailable || (query == display_device::QueryType::Active && !(path.flags & DISPLAYCONFIG_PATH_ACTIVE))) {
           continue;
         }
         if (api.getDeviceId(path).empty() || api.getMonitorDevicePath(path).empty()) {
@@ -1065,7 +1065,11 @@ namespace platf::source_backend {
   }
 
   std::optional<bool> physical_source_available() {
-    return checked_availability(display_device::WinApiLayer {});
+    return checked_availability(display_device::WinApiLayer {}, display_device::QueryType::All);
+  }
+
+  std::optional<bool> active_desktop_available() {
+    return checked_availability(display_device::WinApiLayer {}, display_device::QueryType::Active);
   }
 
   std::shared_ptr<rtsp_stream::source_backend_t> make_backend(options_t options) {
@@ -1080,7 +1084,11 @@ namespace platf::source_backend {
   }
 
   std::optional<bool> test_physical_source_available(const display_device::WinApiLayerInterface &api) {
-    return checked_availability(api);
+    return checked_availability(api, display_device::QueryType::All);
+  }
+
+  std::optional<bool> test_active_desktop_available(const display_device::WinApiLayerInterface &api) {
+    return checked_availability(api, display_device::QueryType::Active);
   }
 
   diagnostics_t test_diagnostics(const rtsp_stream::source_backend_t &backend) {

@@ -84,6 +84,8 @@ namespace platf::source_backend {
 
   /** @brief Read-only checked physical availability; an unavailable query is never headless evidence. */
   std::optional<bool> physical_source_available();
+  /** @brief Verify an already active desktop without activating a display or preparing capture. */
+  std::optional<bool> active_desktop_available();
 
   /** @brief Construct an inactive dispatcher; copying options performs no storage or native work. */
   std::shared_ptr<rtsp_stream::source_backend_t> make_backend(options_t options = {});
@@ -171,6 +173,8 @@ namespace platf::source_backend {
   std::shared_ptr<rtsp_stream::source_backend_t> test_make_backend(options_t options, test_dependencies_t dependencies);
   /** @brief Exercise the checked read-only availability query without native access. */
   std::optional<bool> test_physical_source_available(const display_device::WinApiLayerInterface &api);
+  /** @brief Exercise the host-only active path check without native access. */
+  std::optional<bool> test_active_desktop_available(const display_device::WinApiLayerInterface &api);
   /** @brief Copy concrete diagnostics without entering native work. */
   diagnostics_t test_diagnostics(const rtsp_stream::source_backend_t &backend);
   /** @brief Model an independently held guarantee in tests only; no production provenance is claimed. */

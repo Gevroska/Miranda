@@ -26,6 +26,7 @@ extern "C" {
 #include <boost/bind.hpp>
 
 // local includes
+#include "app_catalog.h"
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -52,6 +53,15 @@ using namespace std::literals;
 
 namespace rtsp_stream {
   thread_local bool process_worker_context = false;  ///< The process lane never waits for this owner's executor.
+
+  /** @brief Keep exceptions in user-supplied completion handlers off the owner executor. */
+  static void answer_host_launch(const std::function<void(host_launch_result_e)> &complete, host_launch_result_e result) {
+    try {
+      complete(result);
+    } catch (...) {
+      BOOST_LOG(error) << "Host application launch completion failed";
+    }
+  }
 
   /**
    * @brief Release msg resources.
@@ -567,6 +577,23 @@ namespace rtsp_stream {
       std::chrono::steady_clock::time_point next_progress {};  ///< Polling deadline advances after work finishes.
     };
 
+    /** @brief Exclusive host launch, kept until the worker and any exact rollback have drained. */
+    struct host_launch_t {
+      std::function<void(host_launch_result_e)> complete;  ///< Consumed once after the owner orders the outcome.
+
+      /** @brief Transfer completion to the caller after the result has been committed. */
+      void answer(host_launch_result_e result) {
+        answer_host_launch(std::exchange(complete, {}), result);
+      }
+
+      std::atomic_bool cancelled {false};  ///< Published by Stop/shutdown, read during configured commands.
+      host_launch_result_e outcome = host_launch_result_e::failed;  ///< Read only after joining the worker.
+      proc::host_launch_effects_t effects;  ///< Only effects created by this attempt may be rolled back.
+      bool rollback_pending = false;  ///< Cancellation won after a new incarnation was created.
+      bool rollback_done = false;  ///< Verified by the drained rollback worker.
+      bool existing_only = false;  ///< Occupied source/slots permit only a same-app response.
+    };
+
     /** @brief A capture destructor may only post while this owner's event emitter is alive. */
     struct source_emitter_t {
       std::mutex mutex;
@@ -647,7 +674,7 @@ namespace rtsp_stream {
 
     /** @brief Ensure retained-app exit and backend progress are observed even without media workers. */
     void arm_source_timer() {
-      if (source_timer_armed || (!source && !preflight && !process_work && process_jobs.empty() && !(recovery && recovery->work) && (!recovery || stopping || recovery->blocked))) {
+      if (source_timer_armed || (!source && !preflight && !host_launch && !process_work && process_jobs.empty() && !(recovery && recovery->work) && (!recovery || stopping || recovery->blocked))) {
         return;
       }
       try {
@@ -657,6 +684,9 @@ namespace rtsp_stream {
         if (recovery && recovery->adopted && (recovery->work || process_work)) {
           notify_owner("adopted_work_timer_before_registration");
         }
+        if (has_standalone_catalog_receipt()) {
+          notify_owner("standalone_catalog_timer_before_registration");
+        }
 #endif
         source_timer.async_wait([this](const boost::system::error_code &error) {
           source_timer_armed = false;
@@ -665,7 +695,7 @@ namespace rtsp_stream {
             poll_preflight();
             poll_source();
             poll_retired_recovery();
-            if (source || preflight || process_work || !process_jobs.empty() || (recovery && !stopping && !recovery->blocked) || (recovery && recovery->work)) {
+            if (source || preflight || host_launch || process_work || !process_jobs.empty() || (recovery && !stopping && !recovery->blocked) || (recovery && recovery->work)) {
               arm_source_timer();
             }
           }
@@ -679,6 +709,11 @@ namespace rtsp_stream {
           recovery->retry_requested = false;
           return;
         }
+        if (host_launch || has_standalone_catalog_receipt()) {
+          source_timer_failed = true;
+          return;
+        }
+        source_timer_failed = false;
         throw;
       }
     }
@@ -1497,7 +1532,7 @@ namespace rtsp_stream {
 
     /** @brief Configure the injection seam only while no source or operation owns the backend. */
     bool set_backend(std::function<std::shared_ptr<source_backend_t>()> factory) {
-      if (source || preflight || recovery || session_count() || launch_event.view(0s)) {
+      if (source || preflight || host_launch || recovery || session_count() || launch_event.view(0s)) {
         return false;
       }
       backend_factory = std::move(factory);
@@ -1507,14 +1542,8 @@ namespace rtsp_stream {
 #ifdef _WIN32
     /** @brief Commit only preallocated state at the live owner's single admission ordering point. */
     bool adopt_recovery(std::unique_ptr<recovery_record_t> &candidate) {
-      if (!running || stopping || source || preflight || recovery || process_work || !process_jobs.empty() || pending_process_posts || pending_admissions || liveness_queued || session_count() || launch_event.view(0s)) {
+      if (!running || stopping || source || preflight || host_launch || recovery || process_work || !process_jobs.empty() || pending_process_posts || pending_admissions || liveness_queued || session_count() || launch_event.view(0s) || has_unadmitted_token()) {
         return false;
-      }
-      for (const auto &weak : tokens) {
-        const auto token = weak.lock();
-        if (token && !token->cancelled && !token->admitted) {
-          return false;
-        }
       }
       const auto application = proc::proc.published_snapshot();
       if (application->operation_in_progress || application->lifetime.appid > 0 || application->lifetime.tracked || application->lifetime.placeholder || application->managed_source_instance || application->managed_source_generation) {
@@ -1571,60 +1600,246 @@ namespace rtsp_stream {
       return static_cast<bool>(backend_factory);
     }
 
-    /** @brief Start one owned FIFO process job; its completion never calls back synchronously. */
+    /** @brief Recognize reservations held by sockets even after the original event is no longer available. */
+    bool has_unadmitted_token() const {
+      return std::ranges::any_of(tokens, [](const auto &weak) {
+        const auto token = weak.lock();
+        return token && !token->cancelled && !token->admitted;
+      });
+    }
+
+    /** @brief Observe a host application even when there is no client to poll for its exit. */
+    void arm_host_app_timer() {
+      const auto application = proc::proc.published_snapshot();
+      if (stopping || application->display_cleanup == proc::display_cleanup_e::legacy) {
+        return;
+      }
+      try {
+        host_app_timer.expires_after(500ms);
+        host_app_timer.async_wait([this](const boost::system::error_code &error) {
+          const auto current = proc::proc.published_snapshot();
+          if (!error && !stopping && current->display_cleanup != proc::display_cleanup_e::legacy) {
+            post_liveness();
+            // A POSIX launcher may already be a placeholder while its newly committed
+            // primary still needs one reaping observation.
+            if (!current->lifetime.placeholder) {
+              arm_host_app_timer();
+            }
+          }
+        });
+      } catch (...) {
+        BOOST_LOG(error) << "Could not schedule host application liveness";
+      }
+    }
+
+    /** @brief Register a new host-only request on the owner's admission ordering point. */
+    void prepare_host_launch(const std::shared_ptr<host_launch_t> &request, std::string catalog_file, std::string uuid) {
+      if (stopping) {
+        request->answer(host_launch_result_e::cancelled);
+        return;
+      }
+      const bool source_busy = source && (source->retire_requested || (source->phase != source_phase_e::ready && source->phase != source_phase_e::retained));
+      if (host_launch || preflight || recovery || pending_admissions || source_busy) {
+        request->answer(host_launch_result_e::busy);
+        return;
+      }
+      if (launch_event.view(0s) || has_unadmitted_token() || (source && (source->appid <= 0 || source->app_uuid != uuid))) {
+        request->answer(host_launch_result_e::conflict);
+        return;
+      }
+      poll_process();
+      if (stopping) {
+        request->answer(host_launch_result_e::cancelled);
+        return;
+      }
+      if (process_busy()) {
+        request->answer(host_launch_result_e::busy);
+        return;
+      }
+
+      request->existing_only = source || session_count();
+      const auto source_instance = source ? std::optional {source->application_instance} : std::nullopt;
+      host_launch = request;
+      try {
+        queue_process([request, catalog_file = std::move(catalog_file), uuid = std::move(uuid), source_instance]() {
+          request->outcome = proc::proc.execute_host(catalog_file, uuid, request->existing_only, source_instance, request->cancelled, request->effects);
+        },
+                      process_lifetime_e::preserve);
+      } catch (...) {
+        // A failed enqueue cannot have entered the process worker while the lane was idle.
+        host_launch.reset();
+        request->answer(host_launch_result_e::failed);
+      }
+    }
+
+    /** @brief Post a host request only to a live owner without waiting for any operation. */
+    void dispatch_host_launch(std::string file, std::string uuid, std::function<void(host_launch_result_e)> complete) {
+      std::unique_lock lock {lifecycle_mutex};
+      if (!running || stopping) {
+        lock.unlock();
+        answer_host_launch(complete, host_launch_result_e::busy);
+        return;
+      }
+      std::shared_ptr<host_launch_t> request;
+      ++pending_process_posts;
+      try {
+        request = std::make_shared<host_launch_t>();
+        request->complete = std::move(complete);
+        asio::post(io_context, [this, request, file = std::move(file), uuid = std::move(uuid)]() mutable {
+          --pending_process_posts;
+          prepare_host_launch(request, std::move(file), std::move(uuid));
+          finish_stop();
+        });
+      } catch (...) {
+        --pending_process_posts;
+        lock.unlock();
+        if (request) {
+          request->answer(host_launch_result_e::failed);
+        } else {
+          answer_host_launch(complete, host_launch_result_e::failed);
+        }
+      }
+    }
+
+    /** @brief Consume launch publication and give exact rollback precedence over the next process job. */
+    void complete_host_launch() {
+      const bool cancelled = stopping || host_launch->cancelled.load();
+      const bool rollback = host_launch->effects.instance && (cancelled || host_launch->outcome != host_launch_result_e::launched);
+      if (rollback && !host_launch->rollback_done) {
+        host_launch->rollback_pending = true;
+        return;
+      }
+      if (host_launch->outcome == host_launch_result_e::launched && !rollback) {
+        proc::proc.commit_host_attempt(host_launch->effects);
+      }
+      const auto completed = std::exchange(host_launch, nullptr);
+      const auto result = cancelled ? host_launch_result_e::cancelled : completed->outcome;
+      completed->answer(result);
+      if (result == host_launch_result_e::launched) {
+        arm_host_app_timer();
+      } else if (result == host_launch_result_e::busy) {
+        post_liveness();
+      }
+    }
+
+    using process_completed_t = std::function<void(std::exception_ptr)>;
+
+    /** @brief A process/catalog FIFO operation and its observation policy. */
+    struct process_job_t {
+      std::function<void()> operation;  ///< Executed on the serialized native worker.
+      process_lifetime_e lifetime;  ///< Publication required before consuming the worker.
+      process_completed_t complete {};  ///< Optional owner-thread receipt after full settlement.
+    };
+
+    /** @brief Identify receipts the fallback loop can drain without progressing a source transaction. */
+    bool has_standalone_catalog_receipt() const {
+      return !source && !preflight && !recovery && (process_completed || std::ranges::any_of(process_jobs, [](const auto &job) {
+                                                      return static_cast<bool>(job.complete);
+                                                    }));
+    }
+
+    /** @brief Start a single process operation without blocking the RTSP owner. */
+    void run_process_job(process_job_t job) {
+      auto complete = std::move(job.complete);
+      process_work.emplace(std::async(std::launch::async, [job = std::move(job)]() {
+        process_worker_context = true;
+        auto guard = util::fail_guard([]() {
+          process_worker_context = false;
+        });
+        try {
+          proc::proc.publish_operation(true);
+          job.operation();
+          if (job.lifetime == process_lifetime_e::observe) {
+            proc::proc.refresh_published();
+          }
+          proc::proc.publish_operation(false);
+        } catch (...) {
+          try {
+            proc::proc.publish_operation(false);
+          } catch (...) {}
+          throw;
+        }
+      }));
+      process_completed = std::move(complete);
+    }
+
+    /** @brief Drain one owner-ordered job before starting the next operation. */
     void poll_process() {
       if (process_work) {
         if (process_work->wait_for(0ms) != std::future_status::ready) {
           return;
         }
+        std::exception_ptr worker_error;
         try {
           process_work->get();
         } catch (...) {
+          worker_error = std::current_exception();
           BOOST_LOG(error) << "Process worker completion failed";
         }
         process_work.reset();
+        if (auto complete = std::exchange(process_completed, {})) {
+          complete(worker_error);
+        }
+        if (host_launch) {
+          complete_host_launch();
+        }
       }
-      if (!process_jobs.empty()) {
-        auto job = std::move(process_jobs.front());
-        process_jobs.pop_front();
-        process_work.emplace(std::async(std::launch::async, [job = std::move(job)]() {
-          process_worker_context = true;
-          auto guard = util::fail_guard([]() {
-            process_worker_context = false;
-          });
-          try {
-            proc::proc.publish_operation(true);
-            job.operation();
-            if (job.lifetime == process_lifetime_e::observe) {
-              proc::proc.refresh_published();
-            }
-            proc::proc.publish_operation(false);
-          } catch (...) {
-            try {
-              proc::proc.publish_operation(false);
-            } catch (...) {}
-            BOOST_LOG(error) << "Process operation failed";
-          }
-        }));
+      try {
+        if (host_launch && host_launch->rollback_pending) {
+          const auto attempt = host_launch;
+          run_process_job({[attempt]() {
+                             attempt->rollback_done = proc::proc.rollback_host_attempt(attempt->effects);
+                           },
+                           process_lifetime_e::preserve});
+          host_launch->rollback_pending = false;
+        } else if (!process_jobs.empty()) {
+          // Retain the queued operation if the platform cannot create a worker yet.
+          run_process_job(process_jobs.front());
+          process_jobs.pop_front();
+        }
+      } catch (...) {
+        BOOST_LOG(error) << "Could not dispatch process operation";
       }
       finish_stop();
     }
 
     /** @brief Internal enqueue is owner-only and remains available to accepted work during shutdown. */
-    void queue_process(std::function<void()> operation, process_lifetime_e lifetime = process_lifetime_e::observe) {
-      process_jobs.push_back({std::move(operation), lifetime});
+    void queue_process(std::function<void()> operation, process_lifetime_e lifetime = process_lifetime_e::observe, process_completed_t complete = {}) {
+      process_jobs.push_back({std::move(operation), lifetime, std::move(complete)});
       poll_process();
       arm_source_timer();
     }
 
-    std::future<void> post_process(std::function<void()> operation, process_lifetime_e lifetime = process_lifetime_e::observe) {
+    std::future<void> post_process(std::function<void()> operation, process_lifetime_e lifetime = process_lifetime_e::observe, bool await_settlement = false) {
       auto task = std::make_shared<std::packaged_task<void()>>(std::move(operation));
       auto result = task->get_future();
+      process_completed_t complete;
+      if (await_settlement) {
+        auto settled = std::make_shared<std::promise<void>>();
+        auto operation_result = result.share();
+        result = settled->get_future();
+        complete = [settled, operation_result = std::move(operation_result)](std::exception_ptr worker_error) {
+          try {
+            if (worker_error) {
+              std::rethrow_exception(worker_error);
+            }
+            // A drained worker must already have resolved its callable. Never block the owner.
+            if (operation_result.wait_for(0ms) != std::future_status::ready) {
+              throw std::logic_error {"Process operation completed without a result"};
+            }
+            operation_result.get();
+            settled->set_value();
+          } catch (...) {
+            settled->set_exception(std::current_exception());
+          }
+        };
+      }
       if (on_owner()) {
         queue_process([task]() {
           (*task)();
         },
-                      lifetime);
+                      lifetime,
+                      std::move(complete));
         return result;
       }
       std::unique_lock lock {lifecycle_mutex};
@@ -1644,20 +1859,33 @@ namespace rtsp_stream {
           process_worker_context = previous;
         });
         (*task)();
+        if (complete) {
+          complete(nullptr);
+        }
       } else {
         ++pending_process_posts;
         auto failed_post = util::fail_guard([&]() {
           --pending_process_posts;
         });
-        asio::post(io_context, [this, task, lifetime]() {
+        asio::post(io_context, [this, task, lifetime, complete = std::move(complete)]() mutable {
           --pending_process_posts;
 #ifdef SUNSHINE_TESTS
           notify_owner("process_operation_queued");
 #endif
-          queue_process([task]() {
-            (*task)();
-          },
-                        lifetime);
+          try {
+            process_jobs.push_back({[task]() {
+                                      (*task)();
+                                    },
+                                    lifetime,
+                                    std::move(complete)});
+          } catch (...) {
+            // A failed enqueue releases the receipt here if it never entered the FIFO.
+            BOOST_LOG(error) << "Could not enqueue process operation";
+            finish_stop();
+            return;
+          }
+          poll_process();
+          arm_source_timer();
         });
         failed_post.disable();
       }
@@ -1669,13 +1897,19 @@ namespace rtsp_stream {
     }
 
     bool process_busy() const {
-      return process_work.has_value() || !process_jobs.empty();
+      return host_launch || process_work.has_value() || !process_jobs.empty();
     }
 
     std::future<void> queue_stop(std::function<void(bool, std::uint64_t, std::uint64_t)> operation) {
       const auto managed = source.has_value();
       const auto generation = managed ? source->generation : 0;
-      const auto instance = proc::proc.published_snapshot()->lifetime.instance;
+      const auto application = proc::proc.published_snapshot();
+      const auto instance = application->lifetime.instance;
+      const bool pending_host_start = host_launch && !host_launch->existing_only && !application->lifetime.appid;
+      const bool revert_legacy = !managed && !pending_host_start && application->display_cleanup != proc::display_cleanup_e::untouched_host;
+      if (host_launch) {
+        host_launch->cancelled = true;
+      }
       if (source) {
         source->retire_requested = true;
       }
@@ -1683,8 +1917,8 @@ namespace rtsp_stream {
       clear(true);
       fail_source(503);
       input::terminate_gamepads();
-      auto task = std::make_shared<std::packaged_task<void()>>([operation = std::move(operation), managed, instance, generation]() {
-        operation(managed, instance, generation);
+      auto task = std::make_shared<std::packaged_task<void()>>([operation = std::move(operation), revert_legacy, instance, generation]() {
+        operation(revert_legacy, instance, generation);
       });
       auto result = task->get_future();
       if (!running) {
@@ -1778,7 +2012,7 @@ namespace rtsp_stream {
      * neither recovery completion nor gate release; the server object must outlive the episode.
      */
     void finish_stop() {
-      if (!stopping || source || preflight || process_work || !process_jobs.empty() || pending_process_posts || (recovery && recovery->work) || !shutdown_completion) {
+      if (!stopping || source || preflight || host_launch || process_work || !process_jobs.empty() || pending_process_posts || (recovery && recovery->work) || !shutdown_completion) {
 #ifdef SUNSHINE_TESTS
         if (stopping && !source && !preflight && process_work) {
           notify_owner("stop_process_work_pending");
@@ -1920,7 +2154,7 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
-      if (stopping || (recovery && recovery->adopted) || launch_event.view(0s) || !authorized(*launch_session, false)) {
+      if (stopping || host_launch || (recovery && recovery->adopted) || launch_event.view(0s) || !authorized(*launch_session, false)) {
         return false;
       }
       tokens.emplace_back(launch_session);
@@ -2176,7 +2410,7 @@ namespace rtsp_stream {
      * @brief Runs an iteration of the RTSP server loop
      */
     void iterate() {
-      if (recovery && recovery->adopted && (source_timer_failed || stopping) && (recovery->work || process_work || !process_jobs.empty() || pending_process_posts)) {
+      if ((source_timer_failed || stopping) && (host_launch || (recovery && recovery->adopted && recovery->work) || process_work || !process_jobs.empty() || pending_process_posts)) {
         // The owner loop itself drains accepted futures if timer registration remains unavailable.
         // Keep executor work alive through Stop closing the listener; the finite wait is only for
         // event dispatch, and the existing polls never wait for backend or process completion.
@@ -2225,8 +2459,12 @@ namespace rtsp_stream {
 #ifdef SUNSHINE_TESTS
         notify_owner("stop_begin");
 #endif
+        if (host_launch) {
+          host_launch->cancelled = true;
+        }
         invalidate_launches();
         boost::system::error_code error;
+        host_app_timer.cancel();
         acceptor.close(error);
         clear();
         if (source) {
@@ -2332,20 +2570,17 @@ namespace rtsp_stream {
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
     boost::asio::steady_timer raised_timer {io_context};
+    boost::asio::steady_timer host_app_timer {io_context};  ///< Observe no-viewer application liveness.
     boost::asio::steady_timer source_timer {io_context};  ///< Staged backend polling and retained-app liveness.
     bool source_timer_armed = false;
     bool source_timer_failed = false;  ///< Independent owner-loop draining survives persistent timer-registration failure.
     std::optional<source_record_t> source;  ///< The sole owner of source accounting; metadata owns no capture pin.
     std::shared_ptr<preflight_t> preflight;  ///< Reservation and owned refresh continuation; no backend effect yet.
 
-    /** @brief One operation in the owner-ordered process/catalog FIFO. */
-    struct process_job_t {
-      std::function<void()> operation;  ///< Work performed off the owner.
-      process_lifetime_e lifetime;  ///< Completion observation policy.
-    };
-
+    std::shared_ptr<host_launch_t> host_launch;  ///< Exclusive host admission through worker drain.
     std::deque<process_job_t> process_jobs;  ///< Owner-ordered process/catalog mutations and observations.
     std::optional<std::future<void>> process_work;  ///< Sole in-flight process operation, always polled.
+    process_completed_t process_completed;  ///< Receipt for the current worker, consumed before its successor.
     std::atomic_bool liveness_queued {false};
     std::unique_ptr<recovery_record_t> recovery;  ///< Exact backend and optional startup proof remain owned across blocked states.
     std::atomic_uint64_t published_recovery_generation {0};  ///< Inert retry fence; the record owns its authoritative generation.
@@ -2488,10 +2723,34 @@ namespace rtsp_stream {
       if (!server.authorized(*launch_session, false)) {
         return 403;
       }
+      if (!launch_session->joining) {
+        proc::proc.claim_legacy_display(launch_session->appid, launch_session->app_uuid);
+      }
       launch_session->ready = true;
       completed = true;
       return 200;
     });
+  }
+
+  void launch_host_app_async(std::string catalog_file, std::string app_uuid, std::function<void(host_launch_result_e)> complete) {
+    auto uuid = proc::catalog::canonical_uuid(std::move(app_uuid));
+    if (!uuid) {
+      answer_host_launch(complete, host_launch_result_e::invalid_selector);
+      return;
+    }
+    server.dispatch_host_launch(std::move(catalog_file), std::move(*uuid), std::move(complete));
+  }
+
+  host_launch_result_e launch_host_app(std::string catalog_file, std::string app_uuid) {
+    if (server.on_owner() || process_worker_context) {
+      return host_launch_result_e::busy;
+    }
+    const auto response = std::make_shared<std::promise<host_launch_result_e>>();
+    auto result = response->get_future();
+    launch_host_app_async(std::move(catalog_file), std::move(app_uuid), [response](host_launch_result_e outcome) {
+      response->set_value(outcome);
+    });
+    return result.get();
   }
 
   bool authorize_operation(std::string_view uuid, std::string_view cert, permissions::mask_t required, std::function<void()> operation) {
@@ -2517,7 +2776,7 @@ namespace rtsp_stream {
       operation();
       return;
     }
-    server.post_process(std::move(operation), lifetime).get();
+    server.post_process(std::move(operation), lifetime, true).get();
   }
 
   std::future<void> process_operation(std::function<void()> operation) {
@@ -2585,7 +2844,7 @@ namespace rtsp_stream {
           return done.get_future();
         }
       }
-      return server.queue_stop([authority, allowed](bool managed, std::uint64_t instance, std::uint64_t generation) {
+      return server.queue_stop([authority, allowed](bool revert_legacy, std::uint64_t instance, std::uint64_t generation) {
         const auto state = proc::proc.lock_state();
         if (authority) {
           const auto current = nvhttp::current_client(authority->uuid, authority->cert);
@@ -2595,8 +2854,8 @@ namespace rtsp_stream {
           }
         }
         proc::proc.terminate_source(instance, generation);
-        if (!managed) {
-          display_device::revert_configuration();
+        if (revert_legacy) {
+          proc::restore_legacy_display();
         }
       });
     });

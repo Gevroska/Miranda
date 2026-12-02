@@ -55,6 +55,11 @@
         {{ $t(orderBusy ? '_common.loading' : 'apps.reorder_reload_apps') }}
       </button>
     </div>
+    <div role="status">
+      <div v-if="hostLaunchFeedback" class="alert" :class="hostLaunchFeedback.success ? 'alert-success' : 'alert-warning'">
+        {{ $t(hostLaunchFeedback.key, { name: hostLaunchFeedback.name }) }}
+      </div>
+    </div>
     <p v-if="displayedApps.length && !shortcutHost" class="small text-muted">{{ $t('apps.artemis_host_unavailable') }}</p>
     <p v-else-if="displayedApps.some(row => row.shortcut)" class="small text-muted">{{ $t('apps.artemis_stop_help') }}</p>
     <div class="row g-3" v-if="displayedApps.length > 0">
@@ -98,6 +103,10 @@
               </button>
             </div>
             <p v-else-if="shortcutHost" class="small text-muted mb-2">{{ $t('apps.artemis_app_unavailable') }}</p>
+            <button class="btn btn-sm btn-outline-primary align-self-start mb-2" type="button"
+                    :disabled="!canLaunchHostApp(app)" @click="launchHostApp(app)">
+              {{ $t(pendingHostLaunch && pendingHostLaunch === app.uuid ? 'apps.host_launch_pending' : 'apps.host_launch') }}
+            </button>
             <div class="mt-auto d-flex gap-2">
               <button class="btn btn-sm btn-primary flex-fill" :disabled="appMutationsBlocked" @click="editApp(index)">
                 <edit :size="16" class="icon"></edit>
@@ -467,7 +476,7 @@
               <x :size="18" class="icon"></x>
               {{ $t('_common.cancel') }}
             </button>
-            <button class="btn btn-primary" @click="save">
+            <button class="btn btn-primary" :disabled="appMutationsBlocked" @click="save">
               <save :size="18" class="icon"></save>
               {{ $t('_common.save') }}
             </button>
@@ -561,7 +570,7 @@
               <x :size="18" class="icon"></x>
               {{ $t('_common.cancel') }}
             </button>
-            <button type="button" class="btn btn-danger" @click="confirmDelete">
+            <button type="button" class="btn btn-danger" :disabled="appMutationsBlocked" @click="confirmDelete">
               <trash-2 :size="18" class="icon"></trash-2>
               {{ $t('apps.delete') }}
             </button>
@@ -672,6 +681,19 @@
     Trash2,
     X,
   } from '@lucide/vue'
+
+  const hostLaunchResults = new Map([
+    ['launched', [200, 'apps.host_launch_started']],
+    ['already_running', [200, 'apps.host_launch_already_running']],
+    ['invalid_request', [400, 'apps.host_launch_denied']],
+    ['invalid_selector', [400, 'apps.host_launch_denied']],
+    ['not_found', [404, 'apps.host_launch_not_found']],
+    ['conflict', [409, 'apps.host_launch_conflict']],
+    ['busy', [503, 'apps.host_launch_busy']],
+    ['display_unavailable', [503, 'apps.host_launch_display_unavailable']],
+    ['cancelled', [503, 'apps.host_launch_cancelled']],
+    ['failed', [500, 'apps.host_launch_failed']],
+  ]);
 
   /**
    * Return the GameDB bucket for an application name.
@@ -790,6 +812,8 @@
         orderBusy: false,
         orderError: "",
         orderReloadMessage: "",
+        pendingHostLaunch: null,
+        hostLaunchFeedback: null,
         shortcutHost: null,
         deleteError: "",
         version: null,
@@ -810,10 +834,10 @@
       canReorderApps() {
         return this.catalogCurrent && typeof this.catalogRevision === 'string' && !!this.catalogRevision &&
           this.apps.length >= 2 && this.apps.every(app => isArtemisUuid(app.uuid)) &&
-          !this.catalogWriting && !this.coverFinderBusy && !this.orderReloadMessage;
+          !this.catalogWriting && !this.coverFinderBusy && !this.orderReloadMessage && !this.pendingHostLaunch;
       },
       appMutationsBlocked() {
-        return !!(this.orderDraft || this.orderReloadMessage);
+        return !!(this.orderDraft || this.orderReloadMessage || this.pendingHostLaunch);
       },
       orderChanged() {
         const draft = this.orderDraft;
@@ -894,6 +918,7 @@
     },
     beforeUnmount() {
       this.catalogRequest = null;
+      this.pendingHostLaunch = null;
       this.orderBusy = false;
       this.orderDraft = null;
       if (this.$refs.orderDialog.open) this.$refs.orderDialog.close();
@@ -987,6 +1012,38 @@
         } finally {
           if (this.catalogRequest === request) this.catalogRequest = null;
         }
+      },
+      canLaunchHostApp(app) {
+        return this.catalogCurrent && !this.appMutationsBlocked && !this.catalogWriting && !this.coverFinderBusy &&
+          isArtemisUuid(app?.uuid) && app.uuid === app.uuid.toLowerCase();
+      },
+      async launchHostApp(app) {
+        if (!this.canLaunchHostApp(app) || !this.apps.includes(app)) return;
+
+        const { uuid } = app;
+        const feedback = { name: app.name || this.$t('apps.reorder_unnamed_app'), key: 'apps.host_launch_unknown', success: false };
+        this.pendingHostLaunch = uuid;
+        this.hostLaunchFeedback = null;
+        try {
+          const response = await apiFetch(`./api/apps/${uuid}/launch`, { method: 'POST', redirect: 'error' });
+          if (response.status === 401 || response.status === 403) {
+            feedback.key = 'apps.host_launch_denied';
+          } else {
+            const body = await response.json();
+            const [status, key] = hostLaunchResults.get(body?.result) ?? [];
+            if (status === response.status && key && body.status === (status === 200)) {
+              feedback.key = key;
+              feedback.success = body.status;
+            } else if (response.status === 400 && body?.status_code === 400 && body.status === false && !Object.hasOwn(body, 'result')) {
+              feedback.key = 'apps.host_launch_denied';
+            }
+          }
+        } catch {
+          // A lost or unreadable response can follow a successful start.
+        }
+        if (this.pendingHostLaunch !== uuid) return;
+        this.pendingHostLaunch = null;
+        this.hostLaunchFeedback = feedback;
       },
       openOrderDialog() {
         if (this.orderDraft || !this.canReorderApps) return;
