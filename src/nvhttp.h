@@ -6,6 +6,7 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -133,6 +134,12 @@ namespace nvhttp {
    * @return Current identity and grants, or no value when stale, disabled or ambiguous.
    */
   std::optional<verified_client_t> current_client(std::string_view uuid, std::string_view cert);
+
+  /**
+   * @brief Capture the exact pairing's current uninterrupted viewing authority.
+   * @return Irreversible revocation flag, published independently of owner and clipboard cleanup.
+   */
+  std::shared_ptr<const std::atomic_bool> current_viewing_authority(std::string_view uuid, std::string_view cert);
 
   /**
    * @brief Persist and reconcile an administrator's explicit device update.

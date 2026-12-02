@@ -2207,7 +2207,7 @@ namespace rtsp_stream {
       if (permissions::allows(client->permissions, permissions::launch)) {
         launch->kind = connection_kind_e::standalone_input;
       } else {
-        if (!viewing_context || !viewing_context->alive()) {
+        if (!stream::viewing_context_alive(viewing_context)) {
           return 403;
         }
         launch->kind = connection_kind_e::attached_input;
@@ -2250,7 +2250,7 @@ namespace rtsp_stream {
       return !session.cancelled && (!require_ready || session.ready) && client &&
              client->revision == session.authorization_revision &&
              permissions::allows(client->permissions, required_permission(session.kind)) &&
-             (session.kind != connection_kind_e::attached_input || (session.control_context && session.control_context->alive()));
+             (session.kind != connection_kind_e::attached_input || stream::viewing_context_alive(session.control_context));
     }
 
     /**
@@ -2422,7 +2422,7 @@ namespace rtsp_stream {
 
       // The context ends at the last viewer's stop, including before a pending attachment's ANNOUNCE.
       const auto pending = launch_event.view(0s);
-      if (pending && pending->kind == connection_kind_e::attached_input && !pending->control_context->alive()) {
+      if (pending && pending->kind == connection_kind_e::attached_input && !stream::viewing_context_alive(pending->control_context)) {
         session_clear(pending->id);
       }
     }

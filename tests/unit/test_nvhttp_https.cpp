@@ -1754,10 +1754,13 @@ namespace {
 
   TEST_F(HttpsApplicationIdentityTest, ViewOnlyInputRequiresAndExpiresWithTheExactViewingContext) {
     ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::controller));
+    ASSERT_TRUE(nvhttp::update_client(uuid_b, std::nullopt, permissions::view));
     const auto identity = nvhttp::current_client(uuid_a, credentials_a.x509);
+    const auto other = nvhttp::current_client(uuid_b, credentials_b.x509);
     ASSERT_TRUE(identity);
+    ASSERT_TRUE(other);
     auto viewer_a = rtsp_stream::test_support::start_clipboard_stream(uuid_a, identity->cert);
-    auto viewer_b = rtsp_stream::test_support::start_clipboard_stream(uuid_b, credentials_b.x509);
+    auto viewer_b = rtsp_stream::test_support::start_clipboard_stream(uuid_b, other->cert);
     const auto id = proc::proc.published_snapshot()->input_only_id;
     const auto request = stream_path("/launch", std::string {"&appid="} + std::to_string(id));
     ASSERT_TRUE(exchange(request).contains("status_code=\"200\""));
@@ -1789,6 +1792,59 @@ namespace {
     EXPECT_EQ(proc::proc.active_identity(), selected);
     EXPECT_EQ(source_preparations, 0);
     EXPECT_EQ(encoder_probes, 0);
+  }
+
+  TEST_F(HttpsApplicationIdentityTest, PublishedViewerRevocationClosesTheOldContextBeforeOwnerReconciliation) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::controller));
+    ASSERT_TRUE(nvhttp::update_client(uuid_b, std::nullopt, permissions::view));
+    const auto client_a = nvhttp::current_client(uuid_a, credentials_a.x509);
+    const auto client_b = nvhttp::current_client(uuid_b, credentials_b.x509);
+    ASSERT_TRUE(client_a);
+    ASSERT_TRUE(client_b);
+    auto old_viewer = rtsp_stream::test_support::start_clipboard_stream(uuid_b, client_b->cert);
+    const auto request = stream_path("/launch", std::string {"&appuuid="} + proc::catalog::input_only_uuid);
+    ASSERT_TRUE(exchange(request).contains("status_code=\"200\""));
+    const auto old_token = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(old_token);
+    const auto attached = rtsp_stream::test_support::claim_input_only_stream(old_token);
+    ASSERT_TRUE(attached);
+    ASSERT_TRUE(nvhttp::update_client(uuid_b, std::nullopt, permissions::view | permissions::mouse));
+    EXPECT_TRUE(stream::session::context_active(*attached));
+
+    std::promise<void> persisted;
+    std::promise<void> continue_reconcile;
+    const auto release = continue_reconcile.get_future().share();
+    auto reset_hook = util::fail_guard([] {
+      nvhttp::test_support::set_client_pre_reconcile_hook();
+    });
+    nvhttp::test_support::set_client_pre_reconcile_hook([&] {
+      persisted.set_value();
+      release.wait();
+    });
+    auto revoked = std::async(std::launch::async, [&] {
+      return nvhttp::update_client(uuid_b, std::nullopt, 0);
+    });
+    auto unblock = util::fail_guard([&] {
+      continue_reconcile.set_value();
+    });
+
+    ASSERT_EQ(persisted.get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_FALSE(stream::session::context_active(*attached));
+    EXPECT_TRUE(exchange(request).contains("status_code=\"403\""));
+
+    auto new_viewer = rtsp_stream::test_support::start_clipboard_stream(uuid_a, client_a->cert);
+    ASSERT_TRUE(exchange(request).contains("status_code=\"200\""));
+    const auto new_token = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(new_token);
+    EXPECT_NE(old_token->control_context, new_token->control_context);
+    EXPECT_FALSE(stream::viewing_context_alive(old_token->control_context));
+    EXPECT_TRUE(stream::viewing_context_alive(new_token->control_context));
+    EXPECT_EQ(stream::session::state(*attached), stream::session::state_e::STOPPING);
+
+    continue_reconcile.set_value();
+    unblock.disable();
+    EXPECT_TRUE(revoked.get());
+    EXPECT_TRUE(rtsp_stream::test_support::token_authorized(new_token));
   }
 
   TEST_F(HttpsApplicationIdentityTest, ViewOnlySameAppSelectorsPrepareFreshSourceWithoutExecutingEditedCommands) {

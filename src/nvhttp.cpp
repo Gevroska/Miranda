@@ -232,6 +232,7 @@ namespace nvhttp {
     bool enabled = true;  ///< Whether this persisted client entry may connect.
     permissions::mask_t permissions = 0;  ///< Explicit implemented rights; pairing alone grants nothing.
     std::uint64_t revision = 0;  ///< Monotonic in-process authorization revision.
+    std::shared_ptr<std::atomic_bool> viewing_authority;  ///< In-memory effective View lifetime, retired at durable publication.
     display_policy::device_preferences_t display;  ///< Typed administrator-owned fresh-source preferences.
     bool display_valid = true;  ///< Malformed saved preferences are preserved until explicitly repaired.
   };
@@ -322,6 +323,28 @@ namespace nvhttp {
   }
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
+
+  /** @brief Prepare a grant handle before persisting a candidate; never reactivate a retired handle. */
+  void prepare_viewing_authority(named_cert_t &client) {
+    if (!client.enabled || !permissions::allows(client.permissions, permissions::view)) {
+      client.viewing_authority.reset();
+    } else if (!client.viewing_authority) {
+      client.viewing_authority = std::make_shared<std::atomic_bool>(true);
+    }
+  }
+
+  /** @brief Publish saved authorization under client_auth_mutex() without waiting for any consumer. */
+  void publish_clients(client_t candidate) {
+    for (const auto &old : client_root.named_devices) {
+      if (old.viewing_authority && !std::ranges::any_of(candidate.named_devices, [&](const auto &entry) {
+            return entry.viewing_authority == old.viewing_authority;
+          })) {
+        old.viewing_authority->store(false);
+      }
+    }
+    client_root = std::move(candidate);
+  }
+
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
 
   /**
@@ -540,7 +563,7 @@ namespace nvhttp {
    * @return Authorized paired identity, or no value for missing, disabled, duplicate or stale records.
    * @note The caller must hold client_auth_mutex().
    */
-  std::optional<verified_client_t> resolve_client_identity(X509 *certificate, const std::string_view original_uuid = {}) {
+  std::optional<verified_client_t> resolve_client_identity(X509 *certificate, const std::string_view original_uuid = {}, std::shared_ptr<const std::atomic_bool> *viewing_authority = nullptr) {
     if (const auto verification_error = verify_client_certificate(certificate); verification_error) {
       BOOST_LOG(warning) << "SSL Verification error :: "sv << verification_error;
       return std::nullopt;
@@ -551,6 +574,9 @@ namespace nvhttp {
       if (stored_certificate && X509_cmp(stored_certificate.get(), certificate) == 0) {
         if (client.uuid.empty() || (!original_uuid.empty() && client.uuid != original_uuid)) {
           return std::nullopt;
+        }
+        if (viewing_authority) {
+          *viewing_authority = client.viewing_authority;
         }
         return verified_client_t {client.uuid, crypto::pem(stored_certificate), client.name, client.permissions, client.revision, client.display, client.display_valid};
       }
@@ -568,6 +594,20 @@ namespace nvhttp {
     }
     std::lock_guard lock {client_auth_mutex()};
     return resolve_client_identity(certificate.get(), uuid);
+  }
+
+  std::shared_ptr<const std::atomic_bool> current_viewing_authority(std::string_view uuid, std::string_view cert) {
+    if (uuid.empty()) {
+      return {};
+    }
+    auto certificate = crypto::x509(cert);
+    if (!certificate) {
+      return {};
+    }
+    std::lock_guard lock {client_auth_mutex()};
+    std::shared_ptr<const std::atomic_bool> authority;
+    resolve_client_identity(certificate.get(), uuid, &authority);
+    return authority;
   }
 
   /**
@@ -1210,8 +1250,9 @@ namespace nvhttp {
       std::lock_guard lock {client_auth_mutex()};
       for (auto &device : clients.named_devices) {
         device.revision = ++authorization_revision;
+        prepare_viewing_authority(device);
       }
-      client_root = std::move(clients);
+      publish_clients(std::move(clients));
       rebuild_client_cert_chain();
       host_id_durable = durable && valid_id;
     } catch (const std::exception &) {
@@ -1265,7 +1306,7 @@ namespace nvhttp {
       if (!save_state(candidate)) {
         return {};
       }
-      client_root = std::move(candidate);
+      publish_clients(std::move(candidate));
       rebuild_client_cert_chain();
     }
     for (const auto &old : replaced) {
@@ -3057,11 +3098,11 @@ namespace nvhttp {
     std::vector<named_cert_t> removed;
     {
       std::lock_guard lock {client_auth_mutex()};
+      removed = client_root.named_devices;
       if (!save_state(client_t {})) {
         return false;
       }
-      removed = std::move(client_root.named_devices);
-      client_root = {};
+      publish_clients({});
       cert_chain.clear();
     }
     for (const auto &device : removed) {
@@ -3088,7 +3129,7 @@ namespace nvhttp {
       if (!save_state(candidate)) {
         return false;
       }
-      client_root = std::move(candidate);
+      publish_clients(std::move(candidate));
       rebuild_client_cert_chain();
     }
     drain_clipboard_write(uuid);
@@ -3132,13 +3173,14 @@ namespace nvhttp {
       }
       if (authorization_update) {
         it->revision = ++authorization_revision;
+        prepare_viewing_authority(*it);
       }
       cert = it->cert;
       destroy = !it->enabled;
       if (!save_state(candidate)) {
         return false;
       }
-      client_root = std::move(candidate);
+      publish_clients(std::move(candidate));
       if (authorization_update) {
         rebuild_client_cert_chain();
       }
@@ -3271,7 +3313,7 @@ namespace nvhttp {
 
     void reset_client_state() {
       std::lock_guard lock {client_auth_mutex()};
-      client_root = {};
+      publish_clients({});
       cert_chain.clear();
     }
 

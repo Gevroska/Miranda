@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <stdexcept>
@@ -543,6 +544,78 @@ namespace stream {
 
     control_server_t control_server;  ///< ENet server for GameStream control packets.
   };
+
+  /**
+   * @brief One uninterrupted lifetime of authorized video connections.
+   * @details Grant handles become permanently false at NVHTTP publication. Members own
+   * no stream resources, and liveness reads have no dependency on the NVHTTP mutex.
+   */
+  class viewing_context_t {
+  public:
+    using grant_t = std::shared_ptr<const std::atomic_bool>;
+    using geometry_event_t = safe::mail_raw_t::event_t<input::touch_port_t>;
+
+    struct member_t {
+      const session_t *session;  ///< Opaque membership identity, never dereferenced.
+      grant_t authority;  ///< Exact pairing's current View lifetime.
+      std::weak_ptr<geometry_event_t::element_type> geometry;  ///< Read-only mailbox observation; owns no viewer or capture state.
+    };
+
+    explicit viewing_context_t(member_t viewer):
+        viewers_ {std::move(viewer)} {}
+
+    /** @brief Reuse this lifetime only while an original authorized connection survives. */
+    bool add_viewer(const member_t &viewer) {
+      std::lock_guard lock {mutex_};
+      if (!alive_locked()) {
+        return false;
+      }
+      viewers_.push_back(viewer);
+      return true;
+    }
+
+    /** @brief Drop this session's membership without affecting others with the same pair. */
+    void remove_viewer(const session_t *viewer) {
+      std::lock_guard lock {mutex_};
+      std::erase_if(viewers_, [viewer](const auto &member) {
+        return member.session == viewer;
+      });
+    }
+
+    bool alive() const {
+      std::lock_guard lock {mutex_};
+      return alive_locked();
+    }
+
+    /** @brief Copy the existing captured viewport of an eligible viewer without keeping the viewer alive. */
+    std::optional<input::touch_port_t> geometry() const {
+      std::lock_guard lock {mutex_};
+      for (const auto &viewer : viewers_) {
+        if (viewer.authority->load()) {
+          if (const auto event = viewer.geometry.lock()) {
+            if (const auto port = event->view(0ms); port && *port && viewer.authority->load()) {
+              return *port;
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    }
+
+  private:
+    bool alive_locked() const {
+      return std::ranges::any_of(viewers_, [](const auto &member) {
+        return member.authority->load();
+      });
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<member_t> viewers_;  ///< Current connections with their grant and viewport observation.
+  };
+
+  bool viewing_context_alive(const std::shared_ptr<const viewing_context_t> &context) {
+    return context && context->alive();
+  }
 
   /**
    * @brief Runtime state for one audio/video streaming session.
@@ -2324,8 +2397,13 @@ namespace stream {
 
   /** @brief Join the owner's current viewing context, or establish a new one after it ends. */
   void bind_viewer(session_t &session, std::shared_ptr<viewing_context_t> &viewing_context) {
-    if (!viewing_context || !viewing_context->add_viewer()) {
-      viewing_context = std::make_shared<viewing_context_t>();
+    const auto authority = nvhttp::current_viewing_authority(session.client_uuid, session.client_cert);
+    if (!authority || !authority->load()) {
+      return;
+    }
+    const viewing_context_t::member_t viewer {&session, authority, session.mail->event<input::touch_port_t>(mail::touch_port)};
+    if (!viewing_context || !viewing_context->add_viewer(viewer)) {
+      viewing_context = std::make_shared<viewing_context_t>(viewer);
     }
     session.video_context = viewing_context;
   }
@@ -2360,7 +2438,7 @@ namespace stream {
 
     bool context_active(const session_t &session) {
       return session.kind != rtsp_stream::connection_kind_e::attached_input ||
-             (session.control_context && session.control_context->alive());
+             viewing_context_alive(session.control_context);
     }
 
     bool authorized(const session_t &session, permissions::mask_t grant) {
@@ -2404,7 +2482,7 @@ namespace stream {
       }
 
       if (session.video_context) {
-        session.video_context->remove_viewer();
+        session.video_context->remove_viewer(&session);
       }
       if (input_only(session)) {
         input::close(session.input);
@@ -2506,6 +2584,11 @@ namespace stream {
           };
         }
         session.input = input::alloc(session.mail, session.input_session_id, client ? client->permissions : 0, input_only(session), std::move(context_alive));
+        if (session.control_context) {
+          input::set_attachment_geometry(session.input, [context = session.control_context] {
+            return context->geometry();
+          });
+        }
 
         session.broadcast_ref = broadcast.ref();
         if (!session.broadcast_ref) {

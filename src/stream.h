@@ -6,7 +6,6 @@
 
 // standard includes
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <utility>
@@ -28,33 +27,10 @@ namespace stream {
 
   struct session_t;
 
-  /** @brief One uninterrupted lifetime of authorized video connections, independent of source ownership. */
-  class viewing_context_t {
-  public:
-    /** @brief Reserve another viewer if this context has never lost its last member. */
-    bool add_viewer() {
-      auto count = viewers_.load();
-      while (count != 0) {
-        if (viewers_.compare_exchange_weak(count, count + 1)) {
-          return true;
-        }
-      }
-      return false;
-    }
+  class viewing_context_t;
 
-    /** @brief Leave once when the viewer stops or a published start fails. */
-    void remove_viewer() {
-      viewers_.fetch_sub(1);
-    }
-
-    /** @brief Whether at least one original or joining viewer still belongs to this context. */
-    bool alive() const {
-      return viewers_.load() != 0;
-    }
-
-  private:
-    std::atomic_uint viewers_ {1};  ///< Starts with the viewer that created the context.
-  };
+  /** @brief Check whether an exact viewing context still has an authorized video member. */
+  bool viewing_context_alive(const std::shared_ptr<const viewing_context_t> &context);
 
   /**
    * @brief Stream configuration shared by capture and network senders.

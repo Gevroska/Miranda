@@ -398,6 +398,7 @@ namespace input {
     bool input_only = false;  ///< Independent connection with transient controllers and no capture geometry.
     bool cleanup_complete = false;  ///< Whether reset() has claimed the synchronous release.
     std::function<bool()> context_alive;  ///< Optional immutable viewing-context gate.
+    std::function<std::optional<touch_port_t>()> attachment_geometry;  ///< Copy-only geometry function for an attached controller.
     bool retain_controllers = true;  ///< Disable/unpair/global Stop prevent later retention.
     std::unordered_map<key_press_id_t, held_key_t> held_keys;  ///< Client keys and their actual host contributions.
     std::bitset<6> held_mouse;  ///< This connection's contributions to all five mouse buttons.
@@ -913,6 +914,13 @@ namespace input {
   void refresh_touch_port(std::shared_ptr<input_t> &input) {
     if (input->input_only) {
       input->touch_port = {};
+      if (input->context_alive) {
+        if (input->attachment_geometry) {
+          input->touch_port = input->attachment_geometry().value_or(touch_port_t {});
+        }
+        // An attachment has no target until a current viewer has published geometry.
+        return;
+      }
 #ifdef _WIN32
       // Query geometry without opening capture or changing display settings. Use physical
       // coordinates and require a verified active primary within the desktop bounds.
@@ -943,9 +951,8 @@ namespace input {
 #endif
       return;
     }
-    auto &touch_port_event = input->touch_port_event;
-    if (touch_port_event->peek()) {
-      input->touch_port = *touch_port_event->pop();
+    if (const auto port = input->touch_port_event->view(0ms)) {
+      input->touch_port = *port;
     }
   }
 
@@ -2963,6 +2970,10 @@ namespace input {
         context.refresh_mouse();
       }
     });
+  }
+
+  void set_attachment_geometry(const std::shared_ptr<input_t> &input, std::function<std::optional<touch_port_t>()> read_geometry) {
+    input->attachment_geometry = std::move(read_geometry);
   }
 
   /**

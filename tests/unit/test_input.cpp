@@ -16,6 +16,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -670,8 +671,11 @@ TEST_F(InputGamepadSessionTest, RetargetsRelativeMouseFromLatestStreamGeometry) 
   };
 
   const auto initial_mouse_id = context().mouse->device_id();
-  session_mail->event<input::touch_port_t>(mail::touch_port)->raise(left_viewport);
+  const auto observed_geometry = session_mail->event<input::touch_port_t>(mail::touch_port);
+  observed_geometry->raise(left_viewport);
   input::testing::send_relative_mouse_packet(stream_input, 12, -7);
+  ASSERT_TRUE(observed_geometry->view(std::chrono::milliseconds {0}));
+  EXPECT_EQ(observed_geometry->view(std::chrono::milliseconds {0})->offset_x, -1920);
   const auto left_mouse_id = context().mouse->device_id();
   EXPECT_NE(left_mouse_id, initial_mouse_id);
   auto mouse_event = context().mouse->last_submitted_event();
@@ -692,6 +696,48 @@ TEST_F(InputGamepadSessionTest, RetargetsRelativeMouseFromLatestStreamGeometry) 
   EXPECT_EQ(mouse_event.x, -5);
   EXPECT_EQ(mouse_event.y, 9);
   EXPECT_EQ(context().mouse_viewport.offset_x, 0);
+}
+
+TEST_F(InputGamepadSessionTest, AttachmentAbsoluteInputUsesItsViewerGeometryAndNeverFallsBack) {
+  input::testing::set_input_task_sink([](auto) {
+  });
+  auto remote = input::alloc(std::make_shared<safe::mail_raw_t>(), "attached", permissions::mouse, true, [] {
+    return true;
+  });
+  std::optional<input::touch_port_t> geometry;
+  input::set_attachment_geometry(remote, [&] {
+    return geometry;
+  });
+  const auto move = [&](int x) {
+    NV_ABS_MOUSE_MOVE_PACKET packet {};
+    packet.header.size = util::endian::big<std::uint32_t>(sizeof(packet) - sizeof(packet.header.size));
+    packet.header.magic = util::endian::little(MOUSE_MOVE_ABS_MAGIC);
+    packet.x = util::endian::big<std::int16_t>(x);
+    packet.y = util::endian::big<std::int16_t>(540);
+    packet.width = util::endian::big<std::int16_t>(1920);
+    packet.height = util::endian::big<std::int16_t>(1080);
+    std::vector<std::uint8_t> bytes(sizeof(packet));
+    std::memcpy(bytes.data(), &packet, sizeof(packet));
+    input::passthrough(remote, std::move(bytes));
+    input::testing::process_queued_messages(remote);
+  };
+
+  const auto original_mouse_id = context().mouse->device_id();
+  move(960);
+  EXPECT_EQ(context().mouse->device_id(), original_mouse_id);
+
+  geometry = input::touch_port_t {{-1920, 0, 1920, 1080, 1920, 1080, -1920, 0}, 3840, 1080, 0.0f, 0.0f, 1.0f, 1.0f, 3840, 1080};
+  move(960);
+  EXPECT_EQ(context().mouse_viewport.offset_x, -1920);
+  EXPECT_EQ(context().mouse_viewport.width, 1920);
+  const auto last_event = context().mouse->last_submitted_event();
+  EXPECT_EQ(last_event.kind, lvh::MouseEventKind::absolute_motion);
+
+  geometry.reset();
+  move(100);
+  EXPECT_EQ(context().mouse_viewport.offset_x, -1920);
+  EXPECT_EQ(context().mouse->last_submitted_event().x, last_event.x);
+  input::reset(remote);
 }
 
 TEST_F(InputGamepadSessionTest, EveryNamedPacketRequiresItsOwnIndependentCategoryAtIngressAndDispatch) {
