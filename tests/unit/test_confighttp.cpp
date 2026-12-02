@@ -2594,7 +2594,7 @@ TEST_F(AppLaunchApiTest, ListenerShutdownReleasesAResponseBeforeTheLateOwnerComp
 
   stop_server();
   server.reset();
-  EXPECT_THROW(request.get(), SimpleWeb::system_error);
+  EXPECT_THROW(static_cast<void>(request.get()), SimpleWeb::system_error);
   EXPECT_NO_THROW(complete(result_e::launched));
 }
 

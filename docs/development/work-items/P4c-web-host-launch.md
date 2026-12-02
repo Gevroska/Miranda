@@ -8,6 +8,6 @@ An authenticated Stop remains reachable while the host is preparing an app. Canc
 
 ## Validation
 
-Independent reviews accepted the process, session ownership and Web changes. The Windows UCRT64 host and test executable built at `fc2aae04`. All 25 launch tests and 35 ordering tests passed, including authenticated launch, CSRF enforcement, repeated and conflicting launches, concurrent Stop and cancellation cleanup. All 355 Web tests and the production Web build passed on the reviewed Web candidate. The published branch reproduces the tested source and test files.
+Independent reviews accepted the process, session ownership and Web changes. The Windows UCRT64 host and test executable built at `fc2aae04`. All 25 launch tests and 35 ordering tests passed, including authenticated launch, CSRF enforcement, repeated and conflicting launches, concurrent Stop and cancellation cleanup. All 355 Web tests and the production Web build passed on the reviewed Web candidate. The published production files reproduce those inputs. The hosted ARM64 follow-up explicitly discards the return value in one exception assertion and preserves the assertion.
 
 Hosted platform checks, installed-host use and joining from a real paired client remain pending. Display configurations that require preparation remain outside this slice.
