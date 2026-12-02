@@ -1,0 +1,276 @@
+/**
+ * @file tools/miranda_setup.cpp
+ * @brief Installer preview command for explicitly selected predecessor files.
+ */
+
+// standard includes
+#include <algorithm>
+#include <cstddef>
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+// lib includes
+#include <nlohmann/json.hpp>
+
+// local includes
+#include "src/migration.h"
+
+namespace {
+  namespace fs = std::filesystem;
+  using json = nlohmann::json;
+
+  enum class exit_code : int {
+    ready = 0,
+    invalid_arguments = 2,
+    source_rejected = 3,
+    internal_error = 70,
+  };
+
+  struct selection {
+    std::optional<migration::source_format> format;
+    std::optional<fs::path> settings;
+    std::optional<fs::path> apps;
+  };
+
+  std::optional<fs::path> source_path(std::wstring_view input) {
+    constexpr std::size_t max_path_units = 32000;
+    constexpr auto letters = std::wstring_view {L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"};
+    if (input.size() < 4 || input.size() > max_path_units || letters.find(input[0]) == letters.npos || input[1] != L':' || (input[2] != L'\\' && input[2] != L'/')) {
+      return std::nullopt;
+    }
+    auto native = std::wstring {input};
+    std::ranges::replace(native, L'/', L'\\');
+    if (native.back() == L'\\' || native.find_first_of(L"<>:\"|?*", 2) != native.npos || std::ranges::any_of(native, [](wchar_t ch) {
+          return ch < 0x20;
+        })) {
+      return std::nullopt;
+    }
+    const auto relative = fs::path {native}.relative_path();
+    for (const auto &component : relative) {
+      if (component.empty() || component.native().back() == L'.' || component.native().back() == L' ') {
+        return std::nullopt;
+      }
+    }
+    // Use the extended drive form only after validating the ordinary path grammar.
+    return fs::path {L"\\\\?\\" + native};
+  }
+
+  std::optional<selection> parse_arguments(int count, wchar_t *arguments[]) {
+    if ((count != 6 && count != 8) || std::wstring_view {arguments[1]} != L"migration-preview") {
+      return std::nullopt;
+    }
+    selection result;
+    for (int i = 2; i < count; i += 2) {
+      const auto option = std::wstring_view {arguments[i]};
+      const auto value = std::wstring_view {arguments[i + 1]};
+      if (option == L"--format" && !result.format) {
+        if (value == L"apollo") {
+          result.format = migration::source_format::apollo;
+        } else if (value == L"sunshine") {
+          result.format = migration::source_format::sunshine;
+        } else {
+          return std::nullopt;
+        }
+      } else if (option == L"--settings" && !result.settings) {
+        result.settings = source_path(value);
+        if (!result.settings) {
+          return std::nullopt;
+        }
+      } else if (option == L"--apps" && !result.apps) {
+        result.apps = source_path(value);
+        if (!result.apps) {
+          return std::nullopt;
+        }
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (!result.format || (!result.settings && !result.apps)) {
+      return std::nullopt;
+    }
+    return result;
+  }
+
+  std::string_view document_name(migration::document source) {
+    switch (source) {
+      case migration::document::settings:
+        return "settings";
+      case migration::document::applications:
+        return "applications";
+      case migration::document::input:
+        return "input";
+    }
+    return "input";
+  }
+
+  std::string_view diagnostic_code(migration::issue_code code) {
+    using enum migration::issue_code;
+    switch (code) {
+      case missing_input:
+        return "missing_input";
+      case read_failed:
+        return "read_failed";
+      case size_limit:
+        return "size_limit";
+      case malformed_document:
+        return "malformed_document";
+      case duplicate_setting:
+        return "duplicate_setting";
+      case invalid_value:
+        return "invalid_value";
+      case unsupported_field:
+        return "unsupported_field";
+      case installation_setting:
+        return "installation_setting";
+      case security_setting:
+        return "security_setting";
+      case external_asset:
+        return "external_asset";
+      case predecessor_environment:
+        return "predecessor_environment";
+      case predecessor_fps:
+        return "predecessor_fps";
+      case predecessor_dimensions:
+        return "predecessor_dimensions";
+      case asset_path_omitted:
+        return "asset_path_omitted";
+      case candidate_size_limit:
+        return "candidate_size_limit";
+    }
+    return "unknown_diagnostic";
+  }
+
+  std::string_view safe_field(std::string_view field) {
+    // Unsupported keys and nested labels can contain arbitrary source text.
+    // Only export fixed labels, never send unknown field names to stdout.
+    static constexpr std::string_view names[] {
+      "allow-client-commands",
+      "apps",
+      "apps.exit-timeout",
+      "apps.id",
+      "apps.name",
+      "apps.uuid",
+      "audio_sink",
+      "bind_address",
+      "catalog",
+      "cert",
+      "cmd",
+      "credentials_file",
+      "csrf_allowed_origins",
+      "dd_configuration_option",
+      "dd_hdr_option",
+      "dd_mode_remapping",
+      "dd_refresh_rate_option",
+      "dd_resolution_option",
+      "detached",
+      "elevated",
+      "enable_input_only_mode",
+      "enable_pairing",
+      "env",
+      "file_apps",
+      "file_state",
+      "flags",
+      "force-virtual-display",
+      "gamepad",
+      "gamepad_driver",
+      "global_prep_cmd",
+      "global_state_cmd",
+      "id",
+      "image-path",
+      "install_steam_audio_drivers",
+      "keybindings",
+      "keyboard",
+      "locale",
+      "log_path",
+      "name",
+      "nvenc_preset",
+      "origin_web_ui_allowed",
+      "pkey",
+      "port",
+      "prep-cmd",
+      "scale-factor",
+      "server_cmd",
+      "state-cmd",
+      "sunshine_name",
+      "terminate-on-pause",
+      "upnp",
+      "use-app-identity",
+      "uuid",
+      "version",
+      "virtual-display",
+    };
+    if (const auto known = std::ranges::find(names, field); known != std::end(names)) {
+      return *known;
+    }
+    for (auto prefix : {std::string_view {"prep-cmd"}, std::string_view {"global_prep_cmd"}, std::string_view {"dd_mode_remapping"}}) {
+      if (field.starts_with(prefix) && field.size() > prefix.size() && (field[prefix.size()] == '[' || field[prefix.size()] == '.')) {
+        return prefix;
+      }
+    }
+    return {};
+  }
+
+  json response(std::string_view status, const selection &inputs) {
+    auto selected = json::array();
+    if (inputs.settings) {
+      selected.push_back("settings");
+    }
+    if (inputs.apps) {
+      selected.push_back("applications");
+    }
+    const auto coverage = selected.size() == 2 ? "complete" : selected.empty() ? "none" :
+                                                                                 "partial";
+    return {
+      {"schema", 1},
+      {"operation", "migration-preview"},
+      {"status", status},
+      {"coverage", coverage},
+      {"selected", std::move(selected)},
+      {"diagnostics", json::array()},
+      {"diagnostics_truncated", false},
+    };
+  }
+
+  void append_diagnostics(json &output, const migration::preview_result &preview) {
+    constexpr std::size_t max_diagnostics = 100;
+    const auto count = std::min(max_diagnostics, preview.issues.size());
+    output["diagnostics_truncated"] = count < preview.issues.size();
+    auto &diagnostics = output["diagnostics"];
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &issue = preview.issues[i];
+      json item {{"document", document_name(issue.source)}, {"code", diagnostic_code(issue.code)}};
+      if (issue.position) {
+        item["position"] = *issue.position;
+      }
+      if (const auto field = safe_field(issue.field); !field.empty()) {
+        item["field"] = field;
+      }
+      diagnostics.push_back(std::move(item));
+    }
+  }
+}  // namespace
+
+int wmain(int argc, wchar_t *argv[]) {
+  try {
+    const auto input = parse_arguments(argc, argv);
+    if (!input) {
+      std::cout << response("invalid_arguments", {}).dump() << '\n';
+      return static_cast<int>(exit_code::invalid_arguments);
+    }
+    const auto preview = migration::read_preview(*input->format, input->settings, input->apps);
+    auto output = response(preview.ready ? "preview_ready" : "source_rejected", *input);
+    append_diagnostics(output, preview);
+    std::cout << output.dump() << '\n';
+    return static_cast<int>(preview.ready ? exit_code::ready : exit_code::source_rejected);
+  } catch (const std::exception &) {
+    // Keep exception text out of redirected installer diagnostics.
+    std::cout << R"({"schema":1,"operation":"migration-preview","status":"internal_error","coverage":"none","selected":[],"diagnostics":[],"diagnostics_truncated":false})" << '\n';
+    return static_cast<int>(exit_code::internal_error);
+  }
+}
