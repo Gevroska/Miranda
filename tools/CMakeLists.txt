@@ -47,3 +47,24 @@ target_link_libraries(sunshinesvc
         wtsapi32
         ${PLATFORM_LIBRARIES})
 target_compile_options(sunshinesvc PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+
+add_executable(miranda-setup
+        miranda_setup.cpp
+        miranda_setup.rc
+        "${CMAKE_SOURCE_DIR}/src/migration.cpp"
+)
+target_include_directories(miranda-setup PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(miranda-setup PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(miranda-setup PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+target_link_options(miranda-setup PRIVATE -municode)
+set_property(SOURCE miranda_setup.rc PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/miranda_setup.manifest")
+
+add_custom_target(test-miranda-setup-preview
+        COMMAND "${CMAKE_COMMAND}"
+            "-DSETUP_EXECUTABLE=$<TARGET_FILE:miranda-setup>"
+            "-DTEST_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_SOURCE_DIR}/tests/scripts/test_miranda_setup_preview.cmake"
+        DEPENDS miranda-setup
+        COMMENT "Checking the Windows migration preview process"
+        VERBATIM
+)
