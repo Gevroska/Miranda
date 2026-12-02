@@ -2679,7 +2679,7 @@ await_release()
     char marker {};
     ssize_t received;
     do {
-      received = read(channel, &marker, sizeof(marker));
+      received = ::read(channel, &marker, sizeof(marker));
     } while (received == -1 && errno == EINTR);
     if (received == 1) {
       EXPECT_EQ(marker, 'R');
