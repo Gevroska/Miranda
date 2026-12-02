@@ -1,5 +1,7 @@
 # windows specific packaging
 install(TARGETS sunshine RUNTIME DESTINATION "." COMPONENT application)
+install(FILES "${nonary_sdk_SOURCE_DIR}/LICENSE"
+        DESTINATION "." RENAME LICENSE-libvirtualgamepad.txt COMPONENT application)
 
 # Hardening: include zlib1.dll (loaded via LoadLibrary() in openssl's libcrypto.a)
 install(FILES "${ZLIB}" DESTINATION "." COMPONENT application)
