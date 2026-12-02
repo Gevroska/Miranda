@@ -75,6 +75,15 @@ namespace stream {
     std::optional<int> gcmap;  ///< Optional game-controller mapping override from the launch request.
   };
 
+  /**
+   * @brief Validate one Input Only access unit's negotiated UDP and FEC bounds.
+   * @param packetsize RTSP packet size before the sender adds protocol overhead.
+   * @param min_fec_shards Requested minimum number of parity shards.
+   * @param encrypted Whether the Video AES-GCM prefix is included in each datagram.
+   * @return Whether both the sender and client can represent the negotiated packet layout.
+   */
+  bool valid_input_only_transport(int packetsize, int min_fec_shards, bool encrypted);
+
   namespace session {
     /**
      * @brief Enumerates supported state options.

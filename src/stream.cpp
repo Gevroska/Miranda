@@ -856,6 +856,21 @@ namespace stream {
     }
   }
 
+  constexpr std::size_t video_fec_percentage_max = 255;  ///< Eight-bit FEC percentage in the video header.
+
+  bool valid_input_only_transport(int packetsize, int min_fec_shards, bool encrypted) {
+    constexpr auto udp_payload_max = 65'507;  // Maximum IPv4 UDP payload with no IP options, also safe for IPv6.
+    const auto overhead = MAX_RTP_HEADER_SIZE + (encrypted ? sizeof(video_packet_enc_prefix_t) : 0);
+    if (packetsize < config::PACKETSIZE_MIN || static_cast<std::size_t>(packetsize) + overhead > udp_payload_max || min_fec_shards < 0 || min_fec_shards >= DATA_SHARDS_MAX) {
+      return false;
+    }
+
+    const auto shard_payload = packetsize + MAX_RTP_HEADER_SIZE - sizeof(video_packet_raw_t);
+    const auto data_shards = (input_only_bootstrap.size() + sizeof(video_short_frame_header_t) + shard_payload - 1) / shard_payload;
+    return min_fec_shards <= DATA_SHARDS_MAX - data_shards &&
+           (100 * min_fec_shards) / data_shards <= video_fec_percentage_max;
+  }
+
   namespace fec {
     /**
      * @brief Owning pointer for a Reed-Solomon encoder instance.
@@ -918,6 +933,9 @@ namespace stream {
       auto aligned_data_shards = payload_size / blocksize;
       auto data_shards = aligned_data_shards + (pad ? 1 : 0);
       auto parity_shards = (data_shards * fecpercentage + 99) / 100;
+      if (fecpercentage != 0 && (data_shards == 0 || data_shards >= DATA_SHARDS_MAX || std::max(parity_shards, minparityshards) > DATA_SHARDS_MAX - data_shards)) {
+        throw std::invalid_argument {"Unrepresentable video FEC shard count"};
+      }
 
       // increase the FEC percentage for this frame if the parity shard minimum is not met
       if (parity_shards < minparityshards && fecpercentage != 0) {
@@ -927,6 +945,9 @@ namespace stream {
         BOOST_LOG(verbose) << "Increasing FEC percentage to "sv << fecpercentage << " to meet parity shard minimum"sv << std::endl;
       }
 
+      if (fecpercentage > video_fec_percentage_max) {
+        throw std::invalid_argument {"Unrepresentable video FEC percentage"};
+      }
       auto nr_shards = data_shards + parity_shards;
 
       // If we need to store a zero-padded data shard, allocate that first to
@@ -972,7 +993,9 @@ namespace stream {
         // packets = parity_shards + data_shards
         rs_t rs {reed_solomon_new((int) data_shards, (int) parity_shards)};
 
-        reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
+        if (!rs || reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize) != 0) {
+          throw std::runtime_error {"Could not encode video FEC"};
+        }
       }
 
       return {
@@ -1914,7 +1937,11 @@ namespace stream {
         session->video.lowseq = lowseq;
       } catch (const std::exception &e) {
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
-        std::this_thread::sleep_for(100ms);
+        if (session::input_only(*session)) {
+          session::stop(*session);
+        } else {
+          std::this_thread::sleep_for(100ms);
+        }
       }
     }
 

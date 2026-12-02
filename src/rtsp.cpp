@@ -12,6 +12,7 @@ extern "C" {
 // standard includes
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <deque>
 #include <format>
 #include <future>
@@ -829,6 +830,17 @@ namespace rtsp_stream {
       arm_source_timer();
     }
 
+    /** @brief Retire a failed video source and the controls that rely on its viewing lifetime. */
+    void fail_source_heartbeat() {
+      source->retire_requested = true;
+      fail_source(503);
+      invalidate_launches(true);
+      clear_slots_if([](const auto &slot) {
+        return !stream::session::input_only(slot);
+      });
+      clear(false);
+    }
+
     /** @brief Start a first-source or retained-source admission while holding its reservation. */
     void prepare_source(std::shared_ptr<launch_session_t> launch, std::function<std::pair<int, std::shared_ptr<const display_policy::source_request_t>>(const source_snapshot_t &)> plan, std::function<int()> execute, std::function<void()> rollback, std::shared_ptr<std::promise<int>> result, std::function<void()> refresh) {
       if (!backend_factory || !running || stopping || !authorized(*launch, false)) {
@@ -1014,10 +1026,7 @@ namespace rtsp_stream {
       if (source->metadata && !source->failed) {
         const auto observed = source->backend->status();
         if (observed.generation == source->generation && observed.heartbeat_failed) {
-          source->retire_requested = true;
-          fail_source(503);
-          invalidate_launches();
-          clear();
+          fail_source_heartbeat();
         }
       }
       if (source->work) {
@@ -1177,10 +1186,7 @@ namespace rtsp_stream {
         source->cleanup_blocked = true;
         return;
       } else if (status.heartbeat_failed && !source->failed) {
-        source->retire_requested = true;
-        fail_source(503);
-        invalidate_launches();
-        clear();
+        fail_source_heartbeat();
       }
       if (source->phase == source_phase_e::applying) {
         std::shared_ptr<const capture_source_t> candidate;
@@ -2345,17 +2351,21 @@ namespace rtsp_stream {
     }
 
     /**
-     * @brief Invalidate every token, including accepted sockets no longer in the pending slot.
+     * @brief Invalidate affected tokens, including accepted sockets outside the pending slot.
+     * @param keep_standalone_input Whether failure is confined to the video source and its attachments.
      */
-    void invalidate_launches() {
+    void invalidate_launches(bool keep_standalone_input = false) {
       for (auto &weak : tokens) {
-        if (auto token = weak.lock()) {
+        if (auto token = weak.lock(); token && (!keep_standalone_input || token->kind != connection_kind_e::standalone_input)) {
           token->cancelled = true;
           release_source_pin(*token);
         }
       }
-      raised_timer.cancel();
-      launch_event.pop(0s);
+      const auto pending = launch_event.view(0s);
+      if (!keep_standalone_input || !pending || pending->kind != connection_kind_e::standalone_input) {
+        raised_timer.cancel();
+        launch_event.pop(0s);
+      }
     }
 
     /**
@@ -3498,6 +3508,18 @@ namespace rtsp_stream {
 
     std::int64_t configuredBitrateKbps;
     config.audio.flags[audio::config_t::HOST_AUDIO] = session.host_audio;
+    const auto input_only = session.kind != connection_kind_e::video;
+    const auto transport_integer = [input_only](std::string_view value) {
+      if (!input_only) {
+        return static_cast<int>(util::from_view(value));
+      }
+      int parsed;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (error != std::errc {} || end != value.data() + value.size()) {
+        throw std::out_of_range {"Invalid Input Only transport integer"};
+      }
+      return parsed;
+    };
     try {
       config.audio.channels = (int) util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
       config.audio.mask = (int) util::from_view(args.at("x-nv-audio.surround.channelMask"sv));
@@ -3507,8 +3529,8 @@ namespace rtsp_stream {
         util::from_view(args.at("x-nv-audio.surround.AudioQuality"sv));
 
       config.controlProtocolType = (int) util::from_view(args.at("x-nv-general.useReliableUdp"sv));
-      config.packetsize = (int) util::from_view(args.at("x-nv-video[0].packetSize"sv));
-      config.minRequiredFecPackets = (int) util::from_view(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
+      config.packetsize = transport_integer(args.at("x-nv-video[0].packetSize"sv));
+      config.minRequiredFecPackets = transport_integer(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
       config.mlFeatureFlags = (int) util::from_view(args.at("x-ml-general.featureFlags"sv));
       config.audioQosType = (int) util::from_view(args.at("x-nv-aqos.qosTrafficType"sv));
       config.videoQosType = (int) util::from_view(args.at("x-nv-vqos[0].qosTrafficType"sv));
@@ -3608,7 +3630,7 @@ namespace rtsp_stream {
     // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
     // too low, we'll allow it to exceed the limits rather than reducing the encoding bitrate
     // down to nearly nothing.
-    if (configuredBitrateKbps) {
+    if (!input_only && configuredBitrateKbps) {
       BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
 
       // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
@@ -3630,7 +3652,7 @@ namespace rtsp_stream {
       config.monitor.bitrate = (int) configuredBitrateKbps;
     }
 
-    if (session.kind != connection_kind_e::video && (config.monitor.videoFormat != 0 || config.monitor.dynamicRange != 0 || config.monitor.chromaSamplingType != 0 || !(config.mlFeatureFlags & ML_FF_SESSION_ID_V1) || config.packetsize < config::PACKETSIZE_MIN || config.packetsize > config::PACKETSIZE_MAX)) {
+    if (input_only && (config.monitor.videoFormat != 0 || config.monitor.dynamicRange != 0 || config.monitor.chromaSamplingType != 0 || !(config.mlFeatureFlags & ML_FF_SESSION_ID_V1) || !stream::valid_input_only_transport(config.packetsize, config.minRequiredFecPackets, config.encryptionFlagsEnabled & SS_ENC_VIDEO))) {
       respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
       return;
     }

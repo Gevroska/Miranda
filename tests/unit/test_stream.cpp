@@ -122,6 +122,24 @@ TEST(StreamSessionIdentityTests, AllocationRetainsAuthenticatedUuidAndCertificat
   EXPECT_FALSE(stream::session::source_pin(*session));
 }
 
+TEST(InputOnlyBootstrapTest, AcceptsStandardTransportAndLimitsParityToItsRepresentableRange) {
+  EXPECT_TRUE(stream::valid_input_only_transport(1392, 2, false));
+  EXPECT_TRUE(stream::valid_input_only_transport(1392, 2, true));
+  EXPECT_TRUE(stream::valid_input_only_transport(200, 12, true));
+  EXPECT_FALSE(stream::valid_input_only_transport(1392, 3, true));
+  EXPECT_FALSE(stream::valid_input_only_transport(200, 13, true));
+  EXPECT_FALSE(stream::valid_input_only_transport(1392, -1, false));
+  EXPECT_FALSE(stream::valid_input_only_transport(1392, 255, false));
+}
+
+TEST(InputOnlyBootstrapTest, AccountsForRtpAndEncryptionOverheadInTheDatagramLimit) {
+  EXPECT_FALSE(stream::valid_input_only_transport(199, 0, false));
+  EXPECT_TRUE(stream::valid_input_only_transport(65'491, 0, false));
+  EXPECT_FALSE(stream::valid_input_only_transport(65'492, 0, false));
+  EXPECT_TRUE(stream::valid_input_only_transport(65'459, 0, true));
+  EXPECT_FALSE(stream::valid_input_only_transport(65'460, 0, true));
+}
+
 TEST(InputOnlyBootstrapTest, DecodesOneBlackSdrFrameWithoutReferenceFrames) {
   const auto *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
   ASSERT_NE(codec, nullptr);
