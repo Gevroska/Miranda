@@ -93,7 +93,11 @@ TEST(MigrationPreview, ConvertsApolloV2ApplicationsInSourceOrder) {
 }
 
 TEST(MigrationPreview, SupportsApolloLegacyAndSunshineCatalogRepresentations) {
-  const auto apollo = preview(source_format::apollo, std::nullopt, R"json({"env":"","apps":[{"name":"One","auto-detach":"Off","virtual-display":["on"],"elevated":0,"exit-timeout":"5","detached":""}]})json"sv);
+  const auto apollo = preview(source_format::apollo, std::nullopt, R"json({"env":"","apps":[
+    {"name":"One","auto-detach":"Off","virtual-display":["on"],"elevated":0,"exit-timeout":"5","detached":"",
+     "prep-cmd":[{"do":"example-one","elevated":"1"},{"do":"example-two","elevated":"true"}]},
+    {"name":"Two","force-virtual-display":true}]
+  })json"sv);
   ASSERT_TRUE(apollo.ready);
   ASSERT_TRUE(apollo.applications);
   auto tree = proc::catalog::parse(*apollo.applications);
@@ -103,7 +107,11 @@ TEST(MigrationPreview, SupportsApolloLegacyAndSunshineCatalogRepresentations) {
   EXPECT_EQ(tree["apps"][0]["elevated"], false);
   EXPECT_EQ(tree["apps"][0]["exit-timeout"], "5");
   EXPECT_TRUE(tree["apps"][0]["detached"].is_array());
+  EXPECT_EQ(tree["apps"][0]["prep-cmd"][0]["elevated"], false);
+  EXPECT_EQ(tree["apps"][0]["prep-cmd"][1]["elevated"], true);
   EXPECT_FALSE(tree["apps"][0].contains("uuid"));
+  EXPECT_FALSE(tree["apps"][1].contains("force-virtual-display"));
+  EXPECT_TRUE(has_issue(apollo, document::applications, issue_code::unsupported_field, 2, "force-virtual-display"));
 
   const auto sunshine = preview(source_format::sunshine, std::nullopt, R"json({"env":{"Z":"first", "A":"$(Z)/second"}, "apps":[{"name":"One","id":42,"elevated":"1","prep-cmd":"","detached":["sample"]}]})json"sv);
   ASSERT_TRUE(sunshine.ready);

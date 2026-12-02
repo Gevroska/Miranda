@@ -106,7 +106,13 @@ namespace migration {
       }
     }
 
-    bool convert_prep(json &commands, bool apollo, const report_context &report, const std::string &field) {
+    enum class prep_booleans {
+      property_tree,
+      legacy_apollo,
+      typed_json
+    };
+
+    bool convert_prep(json &commands, bool apollo, prep_booleans booleans, const report_context &report, const std::string &field) {
       if (!commands.is_array()) {
         report.add(issue_code::invalid_value, field);
         return false;
@@ -122,8 +128,14 @@ namespace migration {
           const auto &key = item.key();
           const auto item_field = indexed_field + '.' + key;
           if (key == "elevated") {
-            // Apollo's legacy conversion for per-app preparation commands compares against lowercase true.
-            auto value = legacy_boolean(*item, false);
+            std::optional<bool> value;
+            if (item->is_boolean()) {
+              value = item->get<bool>();
+            } else if (booleans == prep_booleans::legacy_apollo && item->is_string()) {
+              value = *item == "true";
+            } else if (booleans == prep_booleans::property_tree) {
+              value = legacy_boolean(*item, false);
+            }
             if (!value) {
               report.add(issue_code::invalid_value, item_field);
               return false;
@@ -169,7 +181,7 @@ namespace migration {
           if (key == "image-path" && item->is_string() && *item != "" && *item != "desktop.png" && *item != "steam.png" && *item != "./assets/steam.png") {
             report.add(issue_code::external_asset, key);
           }
-        } else if (key == "elevated" || key == "exclude-global-prep-cmd" || key == "auto-detach" || key == "wait-all" || key == "force-virtual-display" || (apollo && key == "virtual-display")) {
+        } else if (key == "elevated" || key == "exclude-global-prep-cmd" || key == "auto-detach" || key == "wait-all" || key == (apollo ? "virtual-display" : "force-virtual-display")) {
           const auto value = apollo && !apollo_legacy && !item->is_boolean() ? std::nullopt : legacy_boolean(*item, apollo_legacy);
           if (!value) {
             report.add(issue_code::invalid_value, key);
@@ -180,7 +192,9 @@ namespace migration {
           if ((!apollo || apollo_legacy) && *item == "") {
             *item = json::array();
           }
-          if (!convert_prep(*item, apollo, report, key)) {
+          const auto booleans = !apollo ? prep_booleans::property_tree : apollo_legacy ? prep_booleans::legacy_apollo :
+                                                                                         prep_booleans::typed_json;
+          if (!convert_prep(*item, apollo, booleans, report, key)) {
             return false;
           }
         } else if (key != "exit-timeout" && key != "uuid" && (key != "id" || apollo)) {
@@ -191,10 +205,6 @@ namespace migration {
         ++item;
       }
       if (apollo && app.contains("virtual-display")) {
-        if (const auto force = app.find("force-virtual-display"); force != app.end() && *force != app["virtual-display"]) {
-          report.add(issue_code::invalid_value, "virtual-display");
-          return false;
-        }
         const auto force = app["virtual-display"].get<bool>();
         app.erase("virtual-display");
         app["force-virtual-display"] = force;
@@ -350,7 +360,7 @@ namespace migration {
     std::optional<std::string> convert_global_prep(std::string_view value, bool apollo, const report_context &report) {
       try {
         auto commands = proc::catalog::parse(std::string {value});
-        if (!convert_prep(commands, apollo, report, "global_prep_cmd")) {
+        if (!convert_prep(commands, apollo, prep_booleans::property_tree, report, "global_prep_cmd")) {
           return std::nullopt;
         }
         // The runtime config lexer treats brackets and '#' literally, even inside JSON strings.
