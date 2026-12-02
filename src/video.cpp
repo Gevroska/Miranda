@@ -9,6 +9,7 @@
 #include <bitset>
 #include <list>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -711,6 +712,13 @@ namespace video {
     config_t config;  ///< Stream or encoder configuration captured for the worker.
   };
 
+  /** @brief The published async display and every mailbox that has observed its geometry. */
+  struct async_display_t {
+    using touch_observer_t = std::weak_ptr<safe::mail_raw_t::event_t<input::touch_port_t>::element_type>;
+    std::weak_ptr<platf::display_t> current;  ///< Capture worker still owns the display.
+    std::set<touch_observer_t, std::owner_less<>> observers;  ///< Includes encoders still waiting in the capture queue.
+  };
+
   /**
    * @brief Asynchronous capture thread state.
    */
@@ -721,7 +729,7 @@ namespace video {
 
     safe::signal_t reinit_event;  ///< Reinit event.
     const encoder_t *encoder_p;  ///< Encoder p.
-    sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;  ///< Display wp.
+    sync_util::sync_t<async_display_t> display;  ///< Geometry publication and display retirement use this lock.
   };
 
   /**
@@ -783,12 +791,15 @@ namespace video {
   }
 
   /** @brief Retire the display and all its viewer geometry at the asynchronous publication fence. */
-  void retire_async_display(sync_util::sync_t<std::weak_ptr<platf::display_t>> &display, const std::vector<capture_ctx_t> &contexts) {
+  void retire_async_display(sync_util::sync_t<async_display_t> &display) {
     const auto lock = display.lock();
-    display->reset();
-    for (const auto &ctx : contexts) {
-      invalidate_touch_port(ctx.touch_port_event);
+    display->current.reset();
+    for (const auto &observer : display->observers) {
+      if (const auto event = observer.lock()) {
+        invalidate_touch_port(event);
+      }
     }
+    display->observers.clear();
   }
 
   /** @brief Final synchronous worker cleanup before the last shared worker reference is released. */
@@ -1766,13 +1777,13 @@ namespace video {
    * @details Capture callbacks share this thread's session queues and reusable image pool.
    *
    * @param capture_ctx_queue Capture context queue.
-   * @param display_wp Weak pointer holder for the active display.
+   * @param display Published display and its geometry observers.
    * @param reinit_event Signal raised while the display is being reinitialized.
    * @param encoder Selected encoder.
    */
   void captureThread(
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
-    sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
+    sync_util::sync_t<async_display_t> &display,
     safe::signal_t &reinit_event,
     const encoder_t &encoder
   ) {
@@ -1780,7 +1791,7 @@ namespace video {
     std::shared_ptr<platf::display_t> disp;
 
     auto fg = util::fail_guard([&]() {
-      retire_async_display(display_wp, capture_ctxs);
+      retire_async_display(display);
       finish_capture_worker(*capture_ctx_queue, capture_ctxs);
     });
 
@@ -1801,7 +1812,7 @@ namespace video {
     if (!prepare_capture_display(disp, capture_config, encoder.platform_formats->dev_type, display_names, display_p, switch_display_event, false)) {
       return;
     }
-    display_wp = disp;
+    display = async_display_t {disp, {}};
 
     constexpr auto capture_buffer_size = 12;
     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
@@ -1939,7 +1950,7 @@ namespace video {
         }
 
         if (capture_switch_requires_reinit(capture_config, switch_display_event)) {
-          retire_async_display(display_wp, capture_ctxs);
+          retire_async_display(display);
           artificial_reinit = true;
           return false;
         }
@@ -1955,7 +1966,7 @@ namespace video {
         artificial_reinit = false;
       }
 
-      retire_async_display(display_wp, capture_ctxs);
+      retire_async_display(display);
       switch (status) {
         case platf::capture_e::reinit:
           {
@@ -2003,7 +2014,7 @@ namespace video {
               return;
             }
 
-            display_wp = disp;
+            display = async_display_t {disp, {}};
 
             reinit_event.reset();
             continue;
@@ -2781,11 +2792,15 @@ namespace video {
   }
 
   /** @brief Publish geometry only while this encoder's exact asynchronous display remains current. */
-  bool publish_async_touch_port(sync_util::sync_t<std::weak_ptr<platf::display_t>> &current, const std::shared_ptr<platf::display_t> &display, const config_t &config, const safe::mail_raw_t::event_t<input::touch_port_t> &event) {
-    const auto lock = current.lock();
-    if (!display || current->lock() != display) {
+  bool publish_async_touch_port(sync_util::sync_t<async_display_t> &state, const std::shared_ptr<platf::display_t> &display, const config_t &config, const safe::mail_raw_t::event_t<input::touch_port_t> &event) {
+    const auto lock = state.lock();
+    if (!display || state->current.lock() != display) {
       return false;
     }
+    std::erase_if(state->observers, [](const auto &observer) {
+      return observer.expired();
+    });
+    state->observers.emplace(event);
     event->raise(make_port(display.get(), config));
     return true;
   }
@@ -3144,12 +3159,11 @@ namespace video {
       // Wait for the display to be ready
       std::shared_ptr<platf::display_t> display;
       {
-        auto display_lock = ref->display_wp.lock();
-        if (ref->display_wp->expired()) {
+        auto display_lock = ref->display.lock();
+        display = ref->display->current.lock();
+        if (!display) {
           continue;
         }
-
-        display = ref->display_wp->lock();
       }
 
       auto &encoder = *chosen_encoder;
@@ -3162,7 +3176,7 @@ namespace video {
       if (shutdown_event->peek() || !images->running()) {
         return;
       }
-      if (!publish_async_touch_port(ref->display_wp, display, config, touch_port_event)) {
+      if (!publish_async_touch_port(ref->display, display, config, touch_port_event)) {
         continue;
       }
 
@@ -3908,24 +3922,28 @@ namespace video {
       return result;
     }
 
-    std::array<bool, 4> capture_async_touch_port_cycle(const std::shared_ptr<platf::display_t> &first, const std::shared_ptr<platf::display_t> &replacement) {
+    std::array<bool, 5> capture_async_touch_port_cycle(const std::shared_ptr<platf::display_t> &first, const std::shared_ptr<platf::display_t> &replacement) {
       auto mailbox = std::make_shared<safe::mail_raw_t>();
       auto port = mailbox->event<input::touch_port_t>(mail::touch_port);
-      sync_util::sync_t<std::weak_ptr<platf::display_t>> display {first};
+      capture_thread_async_ctx_t worker;
+      worker.capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>();
+      worker.display = async_display_t {first, {}};
       config_t config {};
       config.width = 1920;
       config.height = 1080;
-      std::vector<capture_ctx_t> affected {{std::make_shared<img_event_t::element_type>(), port, config}};
-      const auto published = publish_async_touch_port(display, first, config, port) && port->view(0ms)->offset_x == first->offset_x;
+      const auto queued = enqueue_capture_context(worker, {std::make_shared<img_event_t::element_type>(), port, config});
+      const auto published = publish_async_touch_port(worker.display, first, config, port) && port->view(0ms)->offset_x == first->offset_x;
 
-      retire_async_display(display, affected);
+      retire_async_display(worker.display);
       const auto after_loss = port->view(0ms);
       const auto cleared = after_loss && !*after_loss;
-      const auto stale_rejected = !publish_async_touch_port(display, first, config, port);
+      const auto stale_rejected = !publish_async_touch_port(worker.display, first, config, port);
 
-      display = replacement;
-      const auto replaced = publish_async_touch_port(display, replacement, config, port) && port->view(0ms)->offset_x == replacement->offset_x;
-      return {published, cleared, stale_rejected, replaced};
+      const auto pending = worker.capture_ctx_queue->pop(0ms);
+      const auto still_queued = queued && pending && pending->touch_port_event == port;
+      worker.display = async_display_t {replacement, {}};
+      const auto replaced = publish_async_touch_port(worker.display, replacement, config, port) && port->view(0ms)->offset_x == replacement->offset_x;
+      return {still_queued, published, cleared, stale_rejected, replaced};
     }
 
     display_cycle_t capture_display_cycle(const config_t &config, bool synchronous, int switch_request) {
@@ -4124,7 +4142,7 @@ namespace video {
     capture_thread_ctx.capture_thread = std::jthread {
       captureThread,
       capture_thread_ctx.capture_ctx_queue,
-      std::ref(capture_thread_ctx.display_wp),
+      std::ref(capture_thread_ctx.display),
       std::ref(capture_thread_ctx.reinit_event),
       std::ref(*capture_thread_ctx.encoder_p)
     };

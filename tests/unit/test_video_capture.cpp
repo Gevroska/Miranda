@@ -429,7 +429,7 @@ TEST(VideoCaptureQueueTest, BothWorkerTeardownsInvalidateOnlyTheirViewportObserv
   }
 }
 
-TEST(VideoCaptureDisplayTest, AsyncDisplayRetirementCannotRepublishOldViewerGeometry) {
+TEST(VideoCaptureDisplayTest, AsyncDisplayRetirementInvalidatesGeometryPublishedBeforeCaptureAdoption) {
   auto first = std::make_shared<inert_display_t>();
   auto replacement = std::make_shared<inert_display_t>();
   for (const auto &display : {first, replacement}) {
@@ -439,7 +439,8 @@ TEST(VideoCaptureDisplayTest, AsyncDisplayRetirementCannotRepublishOldViewerGeom
     display->env_height = 1080;
   }
   first->offset_x = -1920;
-  const auto [published, cleared, stale_rejected, replaced] = video::test_support::capture_async_touch_port_cycle(first, replacement);
+  const auto [still_queued, published, cleared, stale_rejected, replaced] = video::test_support::capture_async_touch_port_cycle(first, replacement);
+  EXPECT_TRUE(still_queued);
   EXPECT_TRUE(published);
   EXPECT_TRUE(cleared);
   EXPECT_TRUE(stale_rejected);
