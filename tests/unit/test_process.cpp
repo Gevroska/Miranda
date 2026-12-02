@@ -1046,6 +1046,45 @@ TEST(AppCatalogTest, CollisionProbingExhaustionAndRetiredTargetsAreDeterministic
   EXPECT_EQ(tree["miranda-app-identity"]["allocated-ids"].size(), 2);
 }
 
+TEST(AppCatalogTest, InputOnlyKeepsExistingLiveRetiredAndActiveTargetsAndReservesItsOwnId) {
+  auto tree = proc::catalog::parse(R"({"env":{},"apps":[{"name":"Legacy"}],"miranda-app-identity":{"version":1,"allocated-ids":{"1":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}}})");
+  auto inputs = catalog_inputs({3});
+  inputs.active = std::pair {2, APP_UUID_B};
+  inputs.reserve_input_only = true;
+  proc::catalog::normalize(tree, inputs);
+  auto &metadata = tree.at("miranda-app-identity");
+  EXPECT_EQ(tree.at("apps")[0].at("id"), "3");
+  EXPECT_EQ(metadata.at("input-only-id"), 4);
+  EXPECT_EQ(metadata.at("allocated-ids").size(), 3U);
+
+  tree.at("apps").clear();
+  proc::catalog::normalize(tree, inputs);
+  EXPECT_EQ(metadata.at("input-only-id"), 4);
+  EXPECT_THROW(proc::catalog::normalize(tree, [&] {
+                 auto conflicting = inputs;
+                 conflicting.active = std::pair {4, APP_UUID_B};
+                 return conflicting;
+               }()),
+               proc::catalog::error);
+  tree.at("apps").push_back({{"name", "Editable"}, {"uuid", proc::catalog::input_only_uuid}});
+  EXPECT_THROW(proc::catalog::normalize(tree, inputs), proc::catalog::error);
+}
+
+TEST(AppCatalogTest, InputOnlySelectorsRequireAnExplicitMatchingLaunchTarget) {
+  using proc::catalog::select_input_only;
+  constexpr auto id = 42;
+  EXPECT_TRUE(select_input_only("42", std::nullopt, id, false));
+  EXPECT_TRUE(select_input_only("42", "", id, false));
+  EXPECT_TRUE(select_input_only("42", proc::catalog::input_only_uuid, id, false));
+  EXPECT_TRUE(select_input_only("-1", proc::catalog::input_only_uuid, id, false));
+  EXPECT_TRUE(select_input_only(std::nullopt, proc::catalog::input_only_uuid_canonical, id, false));
+  EXPECT_FALSE(select_input_only("43", APP_UUID_A, id, false));
+  EXPECT_THROW(select_input_only("43", proc::catalog::input_only_uuid, id, false), proc::catalog::error);
+  EXPECT_THROW(select_input_only("42", APP_UUID_A, id, false), proc::catalog::error);
+  EXPECT_THROW(select_input_only("-1", proc::catalog::input_only_uuid, id, true), proc::catalog::error);
+  EXPECT_THROW(select_input_only(std::nullopt, proc::catalog::input_only_uuid, 0, false), proc::catalog::error);
+}
+
 TEST(AppCatalogTest, LedgerMustBeBijectiveIncludingCapturedActiveIdentity) {
   auto tree = proc::catalog::parse(R"({"env":{},"apps":[],"miranda-app-identity":{"version":1,"allocated-ids":{"1":"11111111-1111-1111-1111-111111111111","2":"11111111-1111-1111-1111-111111111111"}}})");
   EXPECT_THROW(proc::catalog::normalize(tree, catalog_inputs()), proc::catalog::error);

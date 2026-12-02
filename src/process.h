@@ -143,6 +143,7 @@ namespace proc {
     bool operation_in_progress = false;  ///< A configured command may currently hold process state.
     std::string app_name;  ///< Copied application name for platform notifications.
     std::shared_ptr<const std::vector<ctx_t>> apps = std::make_shared<const std::vector<ctx_t>>();  ///< Immutable published catalog.
+    int input_only_id {};  ///< Durable protocol-only target, excluded from configured apps.
     std::string catalog_path;  ///< Path of the successfully published catalog.
     std::string catalog_revision;  ///< Exact-content catalog precondition.
   };
@@ -296,7 +297,7 @@ namespace proc {
     /**
      * @brief Publish prepared content-cache identity without allocation.
      */
-    void publish_catalog_revision(std::string &path, std::string &revision, const state_guard_t &guard) noexcept;
+    void publish_catalog_revision(std::string &path, std::string &revision, int input_only_id, const state_guard_t &guard) noexcept;
 
     /**
      * @brief Check the last successfully published path/content pair.
@@ -359,6 +360,7 @@ namespace proc {
 
     std::unique_ptr<boost::process::v1::environment> _env = std::make_unique<boost::process::v1::environment>();
     std::vector<ctx_t> _apps;
+    int _input_only_id {};  ///< Reserved Remote Input protocol target from the committed catalog.
     std::string _catalog_path;  ///< Canonical path of the successful content publication.
     std::string _catalog_revision;  ///< SHA-256 of exactly the committed bytes.
     ctx_t _app;

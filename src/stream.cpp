@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <stdexcept>
@@ -29,6 +30,7 @@ extern "C" {
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
+#include "input_only_bootstrap.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
@@ -544,9 +546,81 @@ namespace stream {
   };
 
   /**
+   * @brief One uninterrupted lifetime of authorized video connections.
+   * @details Grant handles become permanently false at NVHTTP publication. Members own
+   * no stream resources, and liveness reads have no dependency on the NVHTTP mutex.
+   */
+  class viewing_context_t {
+  public:
+    using grant_t = std::shared_ptr<const std::atomic_bool>;
+    using geometry_event_t = safe::mail_raw_t::event_t<input::touch_port_t>;
+
+    struct member_t {
+      const session_t *session;  ///< Opaque membership identity, never dereferenced.
+      grant_t authority;  ///< Exact pairing's current View lifetime.
+      std::weak_ptr<geometry_event_t::element_type> geometry;  ///< Read-only mailbox observation; owns no viewer or capture state.
+    };
+
+    explicit viewing_context_t(member_t viewer):
+        viewers_ {std::move(viewer)} {}
+
+    /** @brief Reuse this lifetime only while an original authorized connection survives. */
+    bool add_viewer(const member_t &viewer) {
+      std::lock_guard lock {mutex_};
+      if (!alive_locked()) {
+        return false;
+      }
+      viewers_.push_back(viewer);
+      return true;
+    }
+
+    /** @brief Drop this session's membership without affecting others with the same pair. */
+    void remove_viewer(const session_t *viewer) {
+      std::lock_guard lock {mutex_};
+      std::erase_if(viewers_, [viewer](const auto &member) {
+        return member.session == viewer;
+      });
+    }
+
+    bool alive() const {
+      std::lock_guard lock {mutex_};
+      return alive_locked();
+    }
+
+    /** @brief Copy the existing captured viewport of an eligible viewer without keeping the viewer alive. */
+    std::optional<input::touch_port_t> geometry() const {
+      std::lock_guard lock {mutex_};
+      for (const auto &viewer : viewers_) {
+        if (viewer.authority->load()) {
+          if (const auto event = viewer.geometry.lock()) {
+            if (const auto port = event->view(0ms); port && *port && viewer.authority->load()) {
+              return *port;
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    }
+
+  private:
+    bool alive_locked() const {
+      return std::ranges::any_of(viewers_, [](const auto &member) {
+        return member.authority->load();
+      });
+    }
+
+    mutable std::mutex mutex_;
+    std::vector<member_t> viewers_;  ///< Current connections with their grant and viewport observation.
+  };
+
+  bool viewing_context_alive(const std::shared_ptr<const viewing_context_t> &context) {
+    return context && context->alive();
+  }
+
+  /**
    * @brief Runtime state for one audio/video streaming session.
    */
-  struct session_t {
+  struct session_t: std::enable_shared_from_this<session_t> {
     config_t config;  ///< Stream or encoder configuration captured for the worker.
 
     safe::mail_t mail;  ///< Mailbox used to distribute packets and lifecycle events.
@@ -561,6 +635,7 @@ namespace stream {
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;  ///< Shared broadcast context retained while the session is active.
 
     boost::asio::ip::address localAddress;  ///< Local address.
+    std::atomic_bool control_address_ready {false};  ///< Publishes the local route before sending the Input Only frame.
 
     struct {
       std::string ping_payload;  ///< Payload expected from video-channel ping packets.
@@ -609,6 +684,10 @@ namespace stream {
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
+    std::uint64_t authorization_revision {};  ///< Exact launch grant revision, checked before publishing input state.
+    rtsp_stream::connection_kind_e kind = rtsp_stream::connection_kind_e::video;  ///< Fixed by HTTPS admission.
+    std::shared_ptr<const viewing_context_t> control_context;  ///< Base authority lifetime for attached input.
+    std::shared_ptr<viewing_context_t> video_context;  ///< This video connection's membership in the active viewing lifetime.
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::shared_ptr<const rtsp_stream::capture_source_t> source;  ///< D capture binding; actual teardown requires separate owner pins.
     std::shared_ptr<rtsp_stream::capture_pin_t> source_pin;  ///< Preissued on the owner; D shares it until actual resource destruction.
@@ -738,29 +817,21 @@ namespace stream {
     // Slow path - process new session
     TUPLE_2D(peer_port, peer_addr, platf::from_sockaddr_ex((sockaddr *) &peer->address.address));
     auto lg = _sessions.lock();
-    for (auto pos = std::begin(*_sessions); pos != std::end(*_sessions); ++pos) {
-      auto session_p = *pos;
-
-      // Skip sessions that are already established
-      if (session_p->control.peer) {
-        continue;
-      }
-
-      // Identify the connection by the unique connect data if the client supports it.
-      // Only fall back to IP address matching for clients without session ID support.
-      if (session_p->config.mlFeatureFlags & ML_FF_SESSION_ID_V1) {
-        if (session_p->control.connect_data != connect_data) {
-          continue;
-        } else {
-          BOOST_LOG(debug) << "Initialized new control stream session by connect data match [v2]"sv;
-        }
-      } else {
-        if (session_p->control.expected_peer_address != peer_addr) {
-          continue;
-        } else {
-          BOOST_LOG(debug) << "Initialized new control stream session by IP address match [v1]"sv;
-        }
-      }
+    const auto pending = [](const auto *session) {
+      return !session->control.peer && session->state.load(std::memory_order_acquire) == session::state_e::RUNNING &&
+             session::context_active(*session);
+    };
+    auto match = std::ranges::find_if(*_sessions, [&](const auto *session) {
+      return pending(session) && (session->config.mlFeatureFlags & ML_FF_SESSION_ID_V1) && session->control.connect_data == connect_data;
+    });
+    if (match == _sessions->end()) {
+      // A legacy video slot on the same address cannot take a modern controller's exact match.
+      match = std::ranges::find_if(*_sessions, [&](const auto *session) {
+        return pending(session) && !(session->config.mlFeatureFlags & ML_FF_SESSION_ID_V1) && session->control.expected_peer_address == peer_addr;
+      });
+    }
+    if (match != _sessions->end()) {
+      auto *session_p = *match;
 
       // Once the control stream connection is established, RTSP session state can be torn down
       rtsp_stream::launch_session_clear(session_p->launch_session_id);
@@ -778,6 +849,7 @@ namespace stream {
         throw;
       }
 
+      session_p->control_address_ready.store(true, std::memory_order_release);
       BOOST_LOG(debug) << "Control local address ["sv << local_address << ']';
       BOOST_LOG(debug) << "Control peer address ["sv << peer_addr << ':' << peer_port << ']';
 
@@ -857,6 +929,21 @@ namespace stream {
     }
   }
 
+  constexpr std::size_t video_fec_percentage_max = 255;  ///< Eight-bit FEC percentage in the video header.
+
+  bool valid_input_only_transport(int packetsize, int min_fec_shards, bool encrypted) {
+    constexpr auto udp_payload_max = 65'507;  // Maximum IPv4 UDP payload with no IP options, also safe for IPv6.
+    const auto overhead = MAX_RTP_HEADER_SIZE + (encrypted ? sizeof(video_packet_enc_prefix_t) : 0);
+    if (packetsize < config::PACKETSIZE_MIN || static_cast<std::size_t>(packetsize) + overhead > udp_payload_max || min_fec_shards < 0 || min_fec_shards >= DATA_SHARDS_MAX) {
+      return false;
+    }
+
+    const auto shard_payload = packetsize + MAX_RTP_HEADER_SIZE - sizeof(video_packet_raw_t);
+    const auto data_shards = (input_only_bootstrap.size() + sizeof(video_short_frame_header_t) + shard_payload - 1) / shard_payload;
+    return min_fec_shards <= DATA_SHARDS_MAX - data_shards &&
+           (100 * min_fec_shards) / data_shards <= video_fec_percentage_max;
+  }
+
   namespace fec {
     /**
      * @brief Owning pointer for a Reed-Solomon encoder instance.
@@ -919,6 +1006,9 @@ namespace stream {
       auto aligned_data_shards = payload_size / blocksize;
       auto data_shards = aligned_data_shards + (pad ? 1 : 0);
       auto parity_shards = (data_shards * fecpercentage + 99) / 100;
+      if (fecpercentage != 0 && (data_shards == 0 || data_shards >= DATA_SHARDS_MAX || std::max(parity_shards, minparityshards) > DATA_SHARDS_MAX - data_shards)) {
+        throw std::invalid_argument {"Unrepresentable video FEC shard count"};
+      }
 
       // increase the FEC percentage for this frame if the parity shard minimum is not met
       if (parity_shards < minparityshards && fecpercentage != 0) {
@@ -928,6 +1018,9 @@ namespace stream {
         BOOST_LOG(verbose) << "Increasing FEC percentage to "sv << fecpercentage << " to meet parity shard minimum"sv << std::endl;
       }
 
+      if (fecpercentage > video_fec_percentage_max) {
+        throw std::invalid_argument {"Unrepresentable video FEC percentage"};
+      }
       auto nr_shards = data_shards + parity_shards;
 
       // If we need to store a zero-padded data shard, allocate that first to
@@ -973,7 +1066,9 @@ namespace stream {
         // packets = parity_shards + data_shards
         rs_t rs {reed_solomon_new((int) data_shards, (int) parity_shards)};
 
-        reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize);
+        if (!rs || reed_solomon_encode(rs.get(), shards_p.begin(), (int) nr_shards, (int) blocksize) != 0) {
+          throw std::runtime_error {"Could not encode video FEC"};
+        }
       }
 
       return {
@@ -1225,6 +1320,24 @@ namespace stream {
     return 0;
   }
 
+  /** @brief Notify one peer of the same graceful termination used during broadcast shutdown. */
+  void notify_control_termination(control_server_t *server, session_t *session) {
+    if (!session->control.peer) {
+      return;
+    }
+    control_terminate_t plaintext {};
+    plaintext.header.type = packetTypes[IDX_TERMINATION];
+    plaintext.header.payloadLength = sizeof(plaintext.ec);
+    plaintext.ec = util::endian::big<std::uint32_t>(0x80030023);
+
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size> encrypted_payload;
+    auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
+    if (server->send(payload, session->control.peer)) {
+      TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
+      BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
+    }
+  }
+
   /**
    * @brief Run the broadcast control-channel worker thread.
    *
@@ -1380,7 +1493,8 @@ namespace stream {
     auto shutdown_event = mail::man->event<bool>(mail::shutdown);
     auto broadcast_shutdown_event = mail::man->event<bool>(mail::broadcast_shutdown);
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
-      bool has_session_awaiting_peer = false;
+      bool has_video = false;
+      bool has_viewer_awaiting_peer = false;
 
       {
         auto lg = server->_sessions.lock();
@@ -1395,6 +1509,9 @@ namespace stream {
 
           auto session = *pos;
 
+          if (!session::context_active(*session)) {
+            session::stop(*session);
+          }
           if (now > session->pingTimeout) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
             BOOST_LOG(info) << address << ": Ping Timeout"sv;
@@ -1420,9 +1537,11 @@ namespace stream {
           // Remember if we have a session that's waiting for a peer to connect to the
           // control stream. This ensures the clients are properly notified even when
           // the app terminates before they finish connecting.
-          if (!session->control.peer) {
-            has_session_awaiting_peer = true;
-          } else {
+          if (!session::input_only(*session)) {
+            has_video = true;
+            has_viewer_awaiting_peer |= !session->control.peer;
+          }
+          if (session->control.peer) {
             auto &feedback_queue = session->control.feedback_queue;
             while (input::dispatch_controller_feedback(session->input, feedback_queue, [session](auto &message) {
               send_feedback_msg(session, message);
@@ -1438,44 +1557,29 @@ namespace stream {
 
           ++pos;
         })
-      }
 
-      // Don't break until any pending sessions either expire or connect
-      rtsp_stream::refresh_process_liveness();
-      if (control_should_terminate(*proc::proc.published_snapshot(), has_session_awaiting_peer)) {
-        BOOST_LOG(info) << "Process terminated"sv;
-        break;
-      }
-
-      server->iterate(150ms);
-    }
-
-    // Let all remaining connections know the server is shutting down
-    // reason: graceful termination
-    std::uint32_t reason = 0x80030023;
-
-    control_terminate_t plaintext;
-    plaintext.header.type = packetTypes[IDX_TERMINATION];
-    plaintext.header.payloadLength = sizeof(plaintext.ec);
-    plaintext.ec = util::endian::big<uint32_t>(reason);
-
-    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
-      encrypted_payload;
-
-    auto lg = server->_sessions.lock();
-    for (auto pos = std::begin(*server->_sessions); pos != std::end(*server->_sessions); ++pos) {
-      auto session = *pos;
-
-      // We may not have gotten far enough to have an ENet connection yet
-      if (session->control.peer) {
-        auto payload = encode_control(session, util::view(plaintext), encrypted_payload);
-
-        if (server->send(payload, session->control.peer)) {
-          TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
-          BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
+        if (has_video && control_should_terminate(*proc::proc.published_snapshot(), has_viewer_awaiting_peer)) {
+          BOOST_LOG(info) << "Process terminated"sv;
+          for (auto *session : *server->_sessions) {
+            if (!session::input_only(*session)) {
+              notify_control_termination(server, session);
+              session::stop(*session);
+            }
+          }
+          server->flush();
         }
       }
 
+      if (has_video) {
+        rtsp_stream::refresh_process_liveness();
+      }
+      server->iterate(150ms);
+    }
+
+    // Let all remaining connections know the server is shutting down.
+    auto lg = server->_sessions.lock();
+    for (auto *session : *server->_sessions) {
+      notify_control_termination(server, session);
       session->shutdown_event->raise(true);
       session->controlEnd.raise(true);
     }
@@ -1621,6 +1725,9 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto *session = packet->channel_data;
+      if (session::input_only(*session) && session::state(*session) != session::state_e::RUNNING) {
+        continue;
+      }
       auto lowseq = session->video.lowseq;
 
       std::string_view payload {(char *) packet->data(), packet->data_size()};
@@ -1903,7 +2010,11 @@ namespace stream {
         session->video.lowseq = lowseq;
       } catch (const std::exception &e) {
         BOOST_LOG(error) << "Broadcast video failed "sv << e.what();
-        std::this_thread::sleep_for(100ms);
+        if (session::input_only(*session)) {
+          session::stop(*session);
+        } else {
+          std::this_thread::sleep_for(100ms);
+        }
       }
     }
 
@@ -2158,15 +2269,13 @@ namespace stream {
       ref->message_queue_queue->raise(type, session_id, nullptr);
     });
 
-    auto start_time = std::chrono::steady_clock::now();
-    auto current_time = start_time;
-
-    while (current_time - start_time < config::stream.ping_timeout) {
-      auto delta_time = current_time - start_time;
-
-      auto msg_opt = messages->pop(config::stream.ping_timeout - delta_time);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (auto now = std::chrono::steady_clock::now(); now < deadline && !session->shutdown_event->peek(); now = std::chrono::steady_clock::now()) {
+      auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+      // A revoked bootstrap must not make the owner wait out the entire media ping deadline.
+      auto msg_opt = messages->pop(session::input_only(*session) ? std::min(remaining, 50ms) : remaining);
       if (!msg_opt) {
-        break;
+        continue;
       }
 
       TUPLE_2D_REF(recv_peer, msg, *msg_opt);
@@ -2178,7 +2287,6 @@ namespace stream {
         BOOST_LOG(debug) << "Received ping [v1] from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
       } else {
         BOOST_LOG(debug) << "Received non-ping from "sv << recv_peer.address() << ':' << recv_peer.port() << " ["sv << util::hex_vec(msg) << ']';
-        current_time = std::chrono::steady_clock::now();
         continue;
       }
 
@@ -2189,6 +2297,48 @@ namespace stream {
 
     BOOST_LOG(error) << "Initial Ping Timeout"sv;
     return -1;
+  }
+
+  /** @brief The queued bootstrap keeps its own stream alive until packetization or discard. */
+  struct input_only_packet_t: video::packet_raw_generic {
+    explicit input_only_packet_t(std::shared_ptr<session_t> owner):
+        video::packet_raw_generic({input_only_bootstrap.begin(), input_only_bootstrap.end()}, 1, true),
+        owner {std::move(owner)} {
+      channel_data = this->owner.get();
+      frame_timestamp = std::chrono::steady_clock::now();
+    }
+
+    std::shared_ptr<session_t> owner;  ///< Owns the live packetization state.
+  };
+
+  /** @brief Send the single synthetic access unit needed by the pinned Artemis receiver. */
+  void input_only_bootstrap_thread(std::shared_ptr<session_t> session) {
+    platf::set_thread_name("session::input-bootstrap");
+    auto failed = util::fail_guard([&]() {
+      session::stop(*session);
+    });
+    try {
+      while_starting_do_nothing(session->state);
+      if (session->shutdown_event->peek()) {
+        return;
+      }
+      auto ref = broadcast.ref();
+      if (recv_ping(session.get(), ref, socket_e::video, session->video.ping_payload, session->video.peer, config::stream.ping_timeout) < 0) {
+        return;
+      }
+
+      const auto deadline = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+      while (!session->control_address_ready.load(std::memory_order_acquire)) {
+        if (session->shutdown_event->view(25ms) || std::chrono::steady_clock::now() >= deadline) {
+          return;
+        }
+      }
+      if (!session->shutdown_event->peek() && mail::man->queue<video::packet_t>(mail::video_packets)->raise(std::make_unique<input_only_packet_t>(session))) {
+        failed.disable();
+      }
+    } catch (const std::exception &exception) {
+      BOOST_LOG(error) << "Input Only bootstrap failed: "sv << exception.what();
+    }
   }
 
   /**
@@ -2245,8 +2395,21 @@ namespace stream {
     audio::capture(session->mail, session->config.audio, session);
   }
 
+  /** @brief Join the owner's current viewing context, or establish a new one after it ends. */
+  void bind_viewer(session_t &session, std::shared_ptr<viewing_context_t> &viewing_context) {
+    const auto authority = nvhttp::current_viewing_authority(session.client_uuid, session.client_cert);
+    if (!authority || !authority->load()) {
+      return;
+    }
+    const viewing_context_t::member_t viewer {&session, authority, session.mail->event<input::touch_port_t>(mail::touch_port)};
+    if (!viewing_context || !viewing_context->add_viewer(viewer)) {
+      viewing_context = std::make_shared<viewing_context_t>(viewer);
+    }
+    session.video_context = viewing_context;
+  }
+
   namespace session {
-    std::atomic_uint running_sessions;  ///< Running sessions.
+    std::atomic_uint running_sessions;  ///< Running video sessions.
 
     /**
      * @brief Platform handle returned from stream setup.
@@ -2269,6 +2432,19 @@ namespace stream {
       return session.client_cert;
     }
 
+    bool input_only(const session_t &session) {
+      return session.kind != rtsp_stream::connection_kind_e::video;
+    }
+
+    bool context_active(const session_t &session) {
+      return session.kind != rtsp_stream::connection_kind_e::attached_input ||
+             viewing_context_alive(session.control_context);
+    }
+
+    bool authorized(const session_t &session, permissions::mask_t grant) {
+      return permissions::allows(grant, rtsp_stream::required_permission(session.kind)) && context_active(session);
+    }
+
     std::uint32_t launch_id(session_t &session) {
       return session.launch_session_id;
     }
@@ -2282,6 +2458,9 @@ namespace stream {
     }
 
     void abort_start(session_t &session) {
+      if (session.state.load() == state_e::RUNNING) {
+        stop(session);
+      }
       session.state.store(state_e::STOPPING, std::memory_order_relaxed);
       session.shutdown_event->raise(true);
       join(session);
@@ -2302,6 +2481,12 @@ namespace stream {
         return;
       }
 
+      if (session.video_context) {
+        session.video_context->remove_viewer(&session);
+      }
+      if (input_only(session)) {
+        input::close(session.input);
+      }
       session.shutdown_event->raise(true);
     }
 
@@ -2357,8 +2542,8 @@ namespace stream {
           system_tray::update_tray_pausing(application->app_name);
 #endif
         } else {
-          // We have no app running and also no clients anymore.
-          input::terminate_gamepads();
+          // No application or video clients remain. Independent controllers may still be connected.
+          input::terminate_video_gamepads();
         }
 
         if (revert_display_config && !session.source) {
@@ -2368,6 +2553,11 @@ namespace stream {
         platf::streaming_will_stop();
       }
 
+      if (input_only(session)) {
+        // Release on the RTSP owner even if the broadcaster still owns the queued packet.
+        // Destroying the final broadcast reference on its sending thread would join itself.
+        session.broadcast_ref = decltype(session.broadcast_ref) {};
+      }
       session.counted = false;
       session.joined = true;
 
@@ -2377,14 +2567,28 @@ namespace stream {
     /**
      * @brief Start the audio, video, and control workers for a streaming session.
      */
-    int start(session_t &session, const std::string &addr_string) {
+    int start(session_t &session, const std::string &addr_string, std::shared_ptr<viewing_context_t> *viewing_context) {
 #ifdef SUNSHINE_TESTS
       session.start_fault = start_fault_state;
       if (!session.start_fault)
 #endif
       {
         const auto client = nvhttp::current_client(session.client_uuid, session.client_cert);
-        session.input = input::alloc(session.mail, session.input_session_id, client ? client->permissions : 0);
+        if (input_only(session) && (!client || client->revision != session.authorization_revision || !authorized(session, client->permissions))) {
+          return -1;
+        }
+        std::function<bool()> context_alive;
+        if (session.control_context) {
+          context_alive = [context = session.control_context]() {
+            return context->alive();
+          };
+        }
+        session.input = input::alloc(session.mail, session.input_session_id, client ? client->permissions : 0, input_only(session), std::move(context_alive));
+        if (session.control_context) {
+          input::set_attachment_geometry(session.input, [context = session.control_context] {
+            return context->geometry();
+          });
+        }
 
         session.broadcast_ref = broadcast.ref();
         if (!session.broadcast_ref) {
@@ -2393,7 +2597,12 @@ namespace stream {
         }
       }
 
+      const auto addr = boost::asio::ip::make_address(addr_string);
+      session.video.peer = udp::endpoint {addr, 0};
+      session.audio.peer = udp::endpoint {addr, 0};
+      session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
       session.control.expected_peer_address = addr_string;
+      session.state.store(state_e::STARTING, std::memory_order_release);
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
       // Insert this session into the session list
@@ -2423,15 +2632,6 @@ namespace stream {
       }
 #endif
 
-      auto addr = boost::asio::ip::make_address(addr_string);
-      session.video.peer.address(addr);
-      session.video.peer.port(0);
-
-      session.audio.peer.address(addr);
-      session.audio.peer.port(0);
-
-      session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
-
 #ifdef SUNSHINE_TESTS
       if (session.start_fault) {
         session.audioThread = std::jthread([&session]() {
@@ -2442,12 +2642,20 @@ namespace stream {
         throw std::runtime_error {"Injected failure after first worker start"};
       }
 #endif
+      if (input_only(session)) {
+        session.videoThread = std::jthread {input_only_bootstrap_thread, session.shared_from_this()};
+        session.state.store(state_e::RUNNING, std::memory_order_release);
+        return 0;
+      }
+
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
+      if (viewing_context) {
+        bind_viewer(session, *viewing_context);
+      }
+      session.state.store(state_e::RUNNING, std::memory_order_release);
 
-      session.state.store(state_e::RUNNING, std::memory_order_relaxed);
-
-      // If this is the first session, invoke the platform callbacks
+      // If this is the first video session, invoke the platform callbacks
       const auto first_session = ++running_sessions == 1;
       session.counted = true;
       if (first_session) {
@@ -2470,7 +2678,12 @@ namespace stream {
 
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
-      session->source = launch_session.source;
+      session->authorization_revision = launch_session.authorization_revision;
+      session->kind = launch_session.kind;
+      session->control_context = launch_session.control_context;
+      if (!input_only(*session)) {
+        session->source = launch_session.source;
+      }
       if (session->source) {
         session->source_pin = rtsp_stream::acquire_capture_pin(session->source);
         if (!session->source_pin) {
@@ -2503,6 +2716,13 @@ namespace stream {
           false
         };
         session->video.gcm_iv_counter = 0;
+      }
+
+      if (input_only(*session)) {
+        session->control.peer = nullptr;
+        session->state.store(state_e::STOPPED, std::memory_order_relaxed);
+        session->mail = std::move(mail);
+        return session;
       }
 
       constexpr auto max_block_size = crypto::cipher::round_to_pkcs7_padded(2048);
@@ -2548,13 +2768,21 @@ namespace stream {
 
 #ifdef SUNSHINE_TESTS
   namespace test_support {
-    std::shared_ptr<session_t> make_clipboard_stream(std::string uuid, std::string cert) {
+    std::shared_ptr<session_t> make_clipboard_stream(std::string uuid, std::string cert, std::shared_ptr<viewing_context_t> &context) {
       auto stream = std::make_shared<session_t>();
       stream->mail = std::make_shared<safe::mail_raw_t>();
       stream->shutdown_event = stream->mail->event<bool>(mail::shutdown);
       stream->client_uuid = std::move(uuid);
       stream->client_cert = std::move(cert);
-      stream->state.store(session::state_e::RUNNING, std::memory_order_relaxed);
+      bind_viewer(*stream, context);
+      stream->state.store(session::state_e::RUNNING, std::memory_order_release);
+      return stream;
+    }
+
+    std::shared_ptr<session_t> make_input_only_stream(rtsp_stream::launch_session_t &launch) {
+      config_t config {};
+      auto stream = session::alloc(config, launch);
+      stream->state.store(session::state_e::RUNNING, std::memory_order_release);
       return stream;
     }
   }  // namespace test_support

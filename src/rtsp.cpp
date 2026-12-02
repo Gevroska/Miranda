@@ -12,6 +12,7 @@ extern "C" {
 // standard includes
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <deque>
 #include <format>
 #include <future>
@@ -762,7 +763,7 @@ namespace rtsp_stream {
     /** @brief A start claim is not media ownership until all start operations succeed. */
     bool source_started(launch_session_t &launch, bool success) {
       if (!launch.source_generation) {
-        return success;
+        return success && (launch.kind == connection_kind_e::video || authorized(launch));
       }
       if (!source || source->generation != launch.source_generation) {
         return false;
@@ -827,6 +828,17 @@ namespace rtsp_stream {
         release_source_pin(*token, false, status);
       }
       arm_source_timer();
+    }
+
+    /** @brief Retire a failed video source and the controls that rely on its viewing lifetime. */
+    void fail_source_heartbeat() {
+      source->retire_requested = true;
+      fail_source(503);
+      invalidate_launches(true);
+      clear_slots_if([](const auto &slot) {
+        return !stream::session::input_only(slot);
+      });
+      clear(false);
     }
 
     /** @brief Start a first-source or retained-source admission while holding its reservation. */
@@ -1014,10 +1026,7 @@ namespace rtsp_stream {
       if (source->metadata && !source->failed) {
         const auto observed = source->backend->status();
         if (observed.generation == source->generation && observed.heartbeat_failed) {
-          source->retire_requested = true;
-          fail_source(503);
-          invalidate_launches();
-          clear();
+          fail_source_heartbeat();
         }
       }
       if (source->work) {
@@ -1177,10 +1186,7 @@ namespace rtsp_stream {
         source->cleanup_blocked = true;
         return;
       } else if (status.heartbeat_failed && !source->failed) {
-        source->retire_requested = true;
-        fail_source(503);
-        invalidate_launches();
-        clear();
+        fail_source_heartbeat();
       }
       if (source->phase == source_phase_e::applying) {
         std::shared_ptr<const capture_source_t> candidate;
@@ -1542,7 +1548,7 @@ namespace rtsp_stream {
 #ifdef _WIN32
     /** @brief Commit only preallocated state at the live owner's single admission ordering point. */
     bool adopt_recovery(std::unique_ptr<recovery_record_t> &candidate) {
-      if (!running || stopping || source || preflight || host_launch || recovery || process_work || !process_jobs.empty() || pending_process_posts || pending_admissions || liveness_queued || session_count() || launch_event.view(0s) || has_unadmitted_token()) {
+      if (!running || stopping || source || preflight || host_launch || recovery || process_work || !process_jobs.empty() || pending_process_posts || pending_admissions || liveness_queued || session_count() || !_control_slots.empty() || launch_event.view(0s) || has_unadmitted_token()) {
         return false;
       }
       const auto application = proc::proc.published_snapshot();
@@ -1892,6 +1898,20 @@ namespace rtsp_stream {
       return result;
     }
 
+    /** @brief Start the connection with a viewing membership only for ordinary video. */
+    int start_stream(stream::session_t &session, const std::string &address) {
+      return stream::session::start(session, address, &viewing_context);
+    }
+
+#ifdef SUNSHINE_TESTS
+    /** @brief Publish an inert viewer with real context accounting for admission fixtures. */
+    std::shared_ptr<stream::session_t> start_inert_viewer(std::string uuid, std::string cert) {
+      auto slot = stream::test_support::make_clipboard_stream(std::move(uuid), std::move(cert), viewing_context);
+      insert(slot);
+      return slot;
+    }
+#endif
+
     bool on_owner() {
       return io_context.get_executor().running_in_this_thread();
     }
@@ -2178,6 +2198,31 @@ namespace rtsp_stream {
       return true;
     }
 
+    /** @brief Reserve control authority without a process, display preparation or source claim. */
+    int prepare_input_only(const std::shared_ptr<launch_session_t> &launch) {
+      const auto client = nvhttp::current_client(launch->client_uuid, launch->client_cert);
+      if (!client || client->revision != launch->authorization_revision || !permissions::allows(client->permissions, permissions::view)) {
+        return 403;
+      }
+      if (permissions::allows(client->permissions, permissions::launch)) {
+        launch->kind = connection_kind_e::standalone_input;
+      } else {
+        if (!stream::viewing_context_alive(viewing_context)) {
+          return 403;
+        }
+        launch->kind = connection_kind_e::attached_input;
+        launch->control_context = viewing_context;
+      }
+      if (stopping || host_launch || (recovery && recovery->adopted) || launch_event.view(0s)) {
+        return 503;
+      }
+      if (!session_raise(launch)) {
+        return 403;
+      }
+      launch->ready = true;
+      return 200;
+    }
+
     /**
      * @brief Remove only the caller's reservation; accepted sockets retain a checked token.
      * @param launch_session_id Original reservation identifier.
@@ -2203,7 +2248,9 @@ namespace rtsp_stream {
     bool authorized(const launch_session_t &session, bool require_ready = true) {
       const auto client = nvhttp::current_client(session.client_uuid, session.client_cert);
       return !session.cancelled && (!require_ready || session.ready) && client &&
-             client->revision == session.authorization_revision && permissions::allows(client->permissions, permissions::view);
+             client->revision == session.authorization_revision &&
+             permissions::allows(client->permissions, required_permission(session.kind)) &&
+             (session.kind != connection_kind_e::attached_input || stream::viewing_context_alive(session.control_context));
     }
 
     /**
@@ -2287,44 +2334,43 @@ namespace rtsp_stream {
         }
       }
       const auto client = nvhttp::current_client(uuid, cert);
-      auto lock = _session_slots.lock();
-      for (auto it = _session_slots->begin(); it != _session_slots->end();) {
-        auto &session = **it;
+      clear_slots_if([&](auto &session) {
         if (stream::session::client_uuid(session) != uuid) {
-          ++it;
-        } else if (!client || !permissions::allows(client->permissions, permissions::view)) {
-          stream::session::stop(session);
-          stream::session::join(session);
-          const auto id = stream::session::launch_id(session);
-          it = _session_slots->erase(it);
-          release_source_slot(id);
-        } else {
-          stream::session::update_permissions(session, client->permissions);
-          ++it;
+          return false;
         }
-      }
+        if (!client || stream::session::client_cert(session) != cert || !stream::session::authorized(session, client->permissions)) {
+          return true;
+        }
+        stream::session::update_permissions(session, client->permissions);
+        return false;
+      });
+      clear(false);
       if (destroy) {
         input::terminate_gamepads(cert);
       }
     }
 
     /**
-     * @brief Invalidate every token, including accepted sockets no longer in the pending slot.
+     * @brief Invalidate affected tokens, including accepted sockets outside the pending slot.
+     * @param keep_standalone_input Whether failure is confined to the video source and its attachments.
      */
-    void invalidate_launches() {
+    void invalidate_launches(bool keep_standalone_input = false) {
       for (auto &weak : tokens) {
-        if (auto token = weak.lock()) {
+        if (auto token = weak.lock(); token && (!keep_standalone_input || token->kind != connection_kind_e::standalone_input)) {
           token->cancelled = true;
           release_source_pin(*token);
         }
       }
-      raised_timer.cancel();
-      launch_event.pop(0s);
+      const auto pending = launch_event.view(0s);
+      if (!keep_standalone_input || !pending || pending->kind != connection_kind_e::standalone_input) {
+        raised_timer.cancel();
+        launch_event.pop(0s);
+      }
     }
 
     /**
-     * @brief Get the number of active sessions.
-     * @return Count of active sessions.
+     * @brief Get the number of ordinary video consumers of application and display lifetime.
+     * @return Count of video slots.
      */
     int session_count() {
       auto lg = _session_slots.lock();
@@ -2344,27 +2390,40 @@ namespace rtsp_stream {
 
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
 
-    /**
-     * @brief Clear launch sessions.
-     * @param all If true, clear all sessions. Otherwise, only clear timed out and stopped sessions.
-     * @examples
-     * clear(false);
-     * @examples_end
-     */
-    void clear(bool all = true) {
-      auto lg = _session_slots.lock();
-
-      for (auto i = _session_slots->begin(); i != _session_slots->end();) {
-        auto &slot = *(*i);
-        if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
+    /** @brief Stop and drain matching ordinary and Input Only slots at the owner ordering point. */
+    template<class Predicate>
+    void clear_slots_if(Predicate should_close) {
+      const auto clear_matching = [&](auto &slots, bool video) {
+        for (auto it = slots.begin(); it != slots.end();) {
+          auto &slot = **it;
+          if (!should_close(slot)) {
+            ++it;
+            continue;
+          }
           stream::session::stop(slot);
           stream::session::join(slot);
           const auto id = stream::session::launch_id(slot);
-          i = _session_slots->erase(i);
-          release_source_slot(id);
-        } else {
-          i++;
+          it = slots.erase(it);
+          if (video) {
+            release_source_slot(id);
+          }
         }
+      };
+      auto lock = _session_slots.lock();
+      clear_matching(*_session_slots, true);
+      clear_matching(_control_slots, false);
+    }
+
+    /** @brief Drain all slots, or stopped slots and attachments whose viewing lifetime has ended. */
+    void clear(bool all = true) {
+      clear_slots_if([all](auto &slot) {
+        return all || stream::session::state(slot) == stream::session::state_e::STOPPING || !stream::session::context_active(slot);
+      });
+
+      // The context ends at the last viewer's stop, including before a pending attachment's ANNOUNCE.
+      const auto pending = launch_event.view(0s);
+      if (pending && pending->kind == connection_kind_e::attached_input && !stream::viewing_context_alive(pending->control_context)) {
+        session_clear(pending->id);
       }
     }
 
@@ -2382,19 +2441,10 @@ namespace rtsp_stream {
         }
       }
 
-      auto lg = _session_slots.lock();
-      for (auto i = _session_slots->begin(); i != _session_slots->end();) {
-        auto &slot = *(*i);
-        if (stream::session::client_cert(slot) == cert) {
-          stream::session::stop(slot);
-          stream::session::join(slot);
-          const auto id = stream::session::launch_id(slot);
-          i = _session_slots->erase(i);
-          release_source_slot(id);
-        } else {
-          i++;
-        }
-      }
+      clear_slots_if([cert](auto &slot) {
+        return stream::session::client_cert(slot) == cert;
+      });
+      clear(false);
     }
 
     /**
@@ -2402,9 +2452,13 @@ namespace rtsp_stream {
      * @param session The session to remove.
      */
     void remove(const std::shared_ptr<stream::session_t> &session) {
-      auto lg = _session_slots.lock();
-      _session_slots->erase(session);
-      release_source_slot(stream::session::launch_id(*session));
+      if (stream::session::input_only(*session)) {
+        _control_slots.erase(session);
+      } else {
+        auto lock = _session_slots.lock();
+        _session_slots->erase(session);
+        release_source_slot(stream::session::launch_id(*session));
+      }
     }
 
     /**
@@ -2412,9 +2466,13 @@ namespace rtsp_stream {
      * @param session The session to insert.
      */
     void insert(const std::shared_ptr<stream::session_t> &session) {
-      auto lg = _session_slots.lock();
-      _session_slots->emplace(session);
-      BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
+      if (stream::session::input_only(*session)) {
+        _control_slots.emplace(session);
+      } else {
+        auto lock = _session_slots.lock();
+        _session_slots->emplace(session);
+      }
+      BOOST_LOG(info) << "Session allocated [video: "sv << session_count() << ", Input Only: "sv << _control_slots.size() << ']';
     }
 
     /**
@@ -2442,7 +2500,7 @@ namespace rtsp_stream {
       }
       // If we have a session, we will return to the server loop every
       // 500ms to allow session cleanup to happen.
-      if (session_count() > 0) {
+      if (session_count() > 0 || !_control_slots.empty()) {
         io_context.run_one_for(500ms);
       } else {
         io_context.run_one();
@@ -2576,7 +2634,9 @@ namespace rtsp_stream {
   private:
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
-    sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
+    sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;  ///< Only video consumers of application/display lifetime.
+    std::set<std::shared_ptr<stream::session_t>> _control_slots;  ///< Input Only connections, accessed only on the owner.
+    std::shared_ptr<stream::viewing_context_t> viewing_context;  ///< Never reused after its last video session stops.
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
@@ -2764,6 +2824,13 @@ namespace rtsp_stream {
     return result.get();
   }
 
+  int prepare_input_only(const std::shared_ptr<launch_session_t> &launch_session) {
+    return server.sync([&]() {
+      server.clear(false);
+      return server.prepare_input_only(launch_session);
+    });
+  }
+
   bool authorize_operation(std::string_view uuid, std::string_view cert, permissions::mask_t required, std::function<void()> operation) {
     return server.sync([&]() {
       const auto client = nvhttp::current_client(uuid, cert);
@@ -2942,11 +3009,7 @@ namespace rtsp_stream {
 
       public:
         explicit clipboard_slot_t(std::shared_ptr<stream::session_t> slot):
-            slot {std::move(slot)} {
-          server.sync([this]() {
-            server.insert(this->slot);
-          });
-        }
+            slot {std::move(slot)} {}
 
         ~clipboard_slot_t() override {
           server.sync([this]() {
@@ -2956,7 +3019,22 @@ namespace rtsp_stream {
         }
       };
 
-      return std::make_unique<clipboard_slot_t>(stream::test_support::make_clipboard_stream(std::move(uuid), std::move(cert)));
+      auto slot = server.sync([&]() {
+        return server.start_inert_viewer(std::move(uuid), std::move(cert));
+      });
+      return std::make_unique<clipboard_slot_t>(std::move(slot));
+    }
+
+    std::shared_ptr<stream::session_t> claim_input_only_stream(const std::shared_ptr<launch_session_t> &launch) {
+      return server.sync([&]() -> std::shared_ptr<stream::session_t> {
+        if (launch->kind == connection_kind_e::video || !server.claim(*launch) || !server.source_started(*launch, true)) {
+          return {};
+        }
+        auto slot = stream::test_support::make_input_only_stream(*launch);
+        server.insert(slot);
+        server.session_clear(launch->id);
+        return slot;
+      });
     }
 
     void stop_owner() {
@@ -3226,15 +3304,16 @@ namespace rtsp_stream {
     ss << "a=x-ss-general.encryptionSupported:" << encryption_flags_supported << std::endl;
     ss << "a=x-ss-general.encryptionRequested:" << encryption_flags_requested << std::endl;
 
-    if (video::last_encoder_probe_supported_ref_frames_invalidation) {
+    const auto video_session = session.kind == connection_kind_e::video;
+    if (video_session && video::last_encoder_probe_supported_ref_frames_invalidation) {
       ss << "a=x-nv-video[0].refPicInvalidation:1"sv << std::endl;
     }
 
-    if (video::active_hevc_mode != 1) {
+    if (video_session && video::active_hevc_mode != 1) {
       ss << "sprop-parameter-sets=AAAAAU"sv << std::endl;
     }
 
-    if (video::active_av1_mode != 1) {
+    if (video_session && video::active_av1_mode != 1) {
       ss << "a=rtpmap:98 AV1/90000"sv << std::endl;
     }
 
@@ -3429,6 +3508,18 @@ namespace rtsp_stream {
 
     std::int64_t configuredBitrateKbps;
     config.audio.flags[audio::config_t::HOST_AUDIO] = session.host_audio;
+    const auto input_only = session.kind != connection_kind_e::video;
+    const auto transport_integer = [input_only](std::string_view value) {
+      if (!input_only) {
+        return static_cast<int>(util::from_view(value));
+      }
+      int parsed;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (error != std::errc {} || end != value.data() + value.size()) {
+        throw std::out_of_range {"Invalid Input Only transport integer"};
+      }
+      return parsed;
+    };
     try {
       config.audio.channels = (int) util::from_view(args.at("x-nv-audio.surround.numChannels"sv));
       config.audio.mask = (int) util::from_view(args.at("x-nv-audio.surround.channelMask"sv));
@@ -3438,8 +3529,8 @@ namespace rtsp_stream {
         util::from_view(args.at("x-nv-audio.surround.AudioQuality"sv));
 
       config.controlProtocolType = (int) util::from_view(args.at("x-nv-general.useReliableUdp"sv));
-      config.packetsize = (int) util::from_view(args.at("x-nv-video[0].packetSize"sv));
-      config.minRequiredFecPackets = (int) util::from_view(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
+      config.packetsize = transport_integer(args.at("x-nv-video[0].packetSize"sv));
+      config.minRequiredFecPackets = transport_integer(args.at("x-nv-vqos[0].fec.minRequiredFecPackets"sv));
       config.mlFeatureFlags = (int) util::from_view(args.at("x-ml-general.featureFlags"sv));
       config.audioQosType = (int) util::from_view(args.at("x-nv-aqos.qosTrafficType"sv));
       config.videoQosType = (int) util::from_view(args.at("x-nv-vqos[0].qosTrafficType"sv));
@@ -3539,7 +3630,7 @@ namespace rtsp_stream {
     // by using FEC percentage and audio quality settings. If the calculated bitrate ends up
     // too low, we'll allow it to exceed the limits rather than reducing the encoding bitrate
     // down to nearly nothing.
-    if (configuredBitrateKbps) {
+    if (!input_only && configuredBitrateKbps) {
       BOOST_LOG(debug) << "Client configured bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
 
       // If the FEC percentage isn't too high, adjust the configured bitrate to ensure video
@@ -3559,6 +3650,11 @@ namespace rtsp_stream {
 
       BOOST_LOG(debug) << "Final adjusted video encoding bitrate is "sv << configuredBitrateKbps << " Kbps"sv;
       config.monitor.bitrate = (int) configuredBitrateKbps;
+    }
+
+    if (input_only && (config.monitor.videoFormat != 0 || config.monitor.dynamicRange != 0 || config.monitor.chromaSamplingType != 0 || !(config.mlFeatureFlags & ML_FF_SESSION_ID_V1) || !stream::valid_input_only_transport(config.packetsize, config.minRequiredFecPackets, config.encryptionFlagsEnabled & SS_ENC_VIDEO))) {
+      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return;
     }
 
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
@@ -3593,7 +3689,7 @@ namespace rtsp_stream {
     try {
       stream_session = stream::session::alloc(config, session);
       rtsp_server->insert(stream_session);
-      if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string()) || !rtsp_server->source_started(session, true)) {
+      if (rtsp_server->start_stream(*stream_session, sock.remote_endpoint().address().to_string()) || !rtsp_server->source_started(session, true)) {
         throw std::runtime_error {"Stream start failed"};
       }
     } catch (...) {

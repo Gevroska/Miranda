@@ -395,6 +395,10 @@ namespace input {
 
     std::shared_ptr<controller_set_t> controllers = std::make_shared<controller_set_t>();  ///< Exclusively attached virtual controllers.
     std::string session_id;  ///< Original paired identity used only for idle controller retention.
+    bool input_only = false;  ///< Independent connection with transient controllers and no capture geometry.
+    bool cleanup_complete = false;  ///< Whether reset() has claimed the synchronous release.
+    std::function<bool()> context_alive;  ///< Optional immutable viewing-context gate.
+    std::function<std::optional<touch_port_t>()> attachment_geometry;  ///< Copy-only geometry function for an attached controller.
     bool retain_controllers = true;  ///< Disable/unpair/global Stop prevent later retention.
     std::unordered_map<key_press_id_t, held_key_t> held_keys;  ///< Client keys and their actual host contributions.
     std::bitset<6> held_mouse;  ///< This connection's contributions to all five mouse buttons.
@@ -506,6 +510,11 @@ namespace input {
     return static_cast<std::size_t>(std::countr_zero(category) - 8);
   }
 
+  /** @brief Check closure and any associated viewing lifetime under the input queue guard. */
+  bool input_open(const input_t &input) {
+    return !input.closed && (!input.context_alive || input.context_alive());
+  }
+
   /**
    * @brief Read a category epoch only while its gate is open.
    * @param input Connection state.
@@ -517,7 +526,7 @@ namespace input {
       return std::nullopt;
     }
     std::lock_guard lock {input->input_queue_lock};
-    if (input->closed || !(input->allowed & category)) {
+    if (!input_open(*input) || !(input->allowed & category)) {
       return std::nullopt;
     }
     return input->epochs[category_index(category)];
@@ -903,9 +912,47 @@ namespace input {
    * @param input Input session receiving the geometry.
    */
   void refresh_touch_port(std::shared_ptr<input_t> &input) {
-    auto &touch_port_event = input->touch_port_event;
-    if (touch_port_event->peek()) {
-      input->touch_port = *touch_port_event->pop();
+    if (input->input_only) {
+      input->touch_port = {};
+      if (input->context_alive) {
+        if (input->attachment_geometry) {
+          input->touch_port = input->attachment_geometry().value_or(touch_port_t {});
+        }
+        // An attachment has no target until a current viewer has published geometry.
+        return;
+      }
+#ifdef _WIN32
+      // Query geometry without opening capture or changing display settings. Use physical
+      // coordinates and require a verified active primary within the desktop bounds.
+      const auto dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      if (!dpi) {
+        return;
+      }
+      const auto restore_dpi = util::fail_guard([dpi]() {
+        SetThreadDpiAwarenessContext(dpi);
+      });
+      const auto monitor = MonitorFromPoint(POINT {0, 0}, MONITOR_DEFAULTTOPRIMARY);
+      MONITORINFO info {};
+      info.cbSize = sizeof(info);
+      if (!monitor || !GetMonitorInfoW(monitor, &info) || !(info.dwFlags & MONITORINFOF_PRIMARY)) {
+        return;
+      }
+      const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+      const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+      const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+      const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+      const auto &bounds = info.rcMonitor;
+      if (width <= 0 || height <= 0 || bounds.left < x || bounds.top < y || bounds.right > static_cast<int64_t>(x) + width || bounds.bottom > static_cast<int64_t>(y) + height || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+        return;
+      }
+      const int monitor_width = bounds.right - bounds.left;
+      const int monitor_height = bounds.bottom - bounds.top;
+      input->touch_port = {{bounds.left, bounds.top, monitor_width, monitor_height, monitor_width, monitor_height, x, y}, width, height, 0.0f, 0.0f, 1.0f, 1.0f, width, height};
+#endif
+      return;
+    }
+    if (const auto port = input->touch_port_event->view(0ms)) {
+      input->touch_port = *port;
     }
   }
 
@@ -941,8 +988,10 @@ namespace input {
     }
 
     input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
-    refresh_touch_port(input);
-    if (input->touch_port) {
+    if (!input->input_only) {
+      refresh_touch_port(input);
+    }
+    if (!input->input_only && input->touch_port) {
       platf::move_mouse(
         platf_input,
         platform_touch_port(input->touch_port),
@@ -2465,7 +2514,7 @@ namespace input {
 
     {
       std::lock_guard lock {input->input_queue_lock};
-      if (input->closed || (entry.category && (!(input->allowed & entry.category) || input->epochs[category_index(entry.category)] != entry.epoch))) {
+      if (!input_open(*input) || (entry.category && (!(input->allowed & entry.category) || input->epochs[category_index(entry.category)] != entry.epoch))) {
         return true;
       }
     }
@@ -2569,7 +2618,7 @@ namespace input {
     {
       std::lock_guard lock {input->input_queue_lock};
       const auto category = packet_category(util::endian::little(header.magic));
-      if (input->closed || (category ? !(input->allowed & category) : !input->allowed)) {
+      if (!input_open(*input) || (category ? !(input->allowed & category) : !input->allowed)) {
         return;
       }
       const auto epoch = category ? input->epochs[category_index(category)] : 0;
@@ -2729,7 +2778,9 @@ namespace input {
     sync_input_task([input, allowed, removed, added]() {
       cleanup_categories(input, removed);
       if (added & permissions::controller) {
-        claim_idle_controllers(input);
+        if (!input->input_only) {
+          claim_idle_controllers(input);
+        }
         rebind_controllers(input, true);
       }
       std::lock_guard lock {input->input_queue_lock};
@@ -2760,13 +2811,13 @@ namespace input {
 #endif
     // Serialize the local enqueue with gate closure; a completed revoke cannot be followed by an old send.
     std::lock_guard lock {input->input_queue_lock};
-    if (epoch && !input->closed && (input->allowed & permissions::controller) && input->epochs[category_index(permissions::controller)] == *epoch) {
+    if (epoch && input_open(*input) && (input->allowed & permissions::controller) && input->epochs[category_index(permissions::controller)] == *epoch) {
       send(*message);
     }
     return true;
   }
 
-  void reset(std::shared_ptr<input_t> &input) {
+  void close(const std::shared_ptr<input_t> &input) {
     if (!input) {
       return;
     }
@@ -2781,6 +2832,20 @@ namespace input {
         ++epoch;
       }
       input->input_queue.clear();
+    }
+  }
+
+  void reset(std::shared_ptr<input_t> &input) {
+    if (!input) {
+      return;
+    }
+    close(input);
+    {
+      std::lock_guard lock {input->input_queue_lock};
+      if (input->cleanup_complete) {
+        return;
+      }
+      input->cleanup_complete = true;
     }
     sync_input_task([input]() {
       cleanup_categories(input, permissions::inputs);
@@ -2797,8 +2862,9 @@ namespace input {
     });
   }
 
-  void terminate_gamepads() {
-    sync_input_task([]() {
+  /** @brief Release retained sets and the live controller sets included in this cleanup. */
+  void terminate_gamepads_impl(bool include_input_only) {
+    sync_input_task([include_input_only]() {
       retained_input_map_t inputs;
       std::vector<std::shared_ptr<input_t>> live;
       {
@@ -2806,7 +2872,7 @@ namespace input {
         std::lock_guard lock {state.mutex};
         state.inputs.swap(inputs);
         for (const auto &weak : state.live) {
-          if (auto input = weak.lock()) {
+          if (auto input = weak.lock(); input && (include_input_only || !input->input_only)) {
             live.push_back(input);
           }
         }
@@ -2817,6 +2883,14 @@ namespace input {
       }
       destroy_gamepads(inputs);
     });
+  }
+
+  void terminate_gamepads() {
+    terminate_gamepads_impl(true);
+  }
+
+  void terminate_video_gamepads() {
+    terminate_gamepads_impl(false);
   }
 
   void terminate_gamepads(const std::string_view session_id) {
@@ -2898,12 +2972,19 @@ namespace input {
     });
   }
 
+  void set_attachment_geometry(const std::shared_ptr<input_t> &input, std::function<std::optional<touch_port_t>()> read_geometry) {
+    input->attachment_geometry = std::move(read_geometry);
+  }
+
   /**
    * @brief Allocate and initialize platform input state for a stream.
    */
-  std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id, permissions::mask_t allowed) {
+  std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id, permissions::mask_t allowed, bool input_only, std::function<bool()> context_alive) {
     auto input = std::make_shared<input_t>(mail->event<input::touch_port_t>(mail::touch_port), mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback));
     input->session_id = std::move(session_id);
+    input->input_only = input_only;
+    input->retain_controllers = !input_only;
+    input->context_alive = std::move(context_alive);
     {
       auto &state = retained_input_state();
       std::lock_guard lock {state.mutex};
@@ -2914,7 +2995,7 @@ namespace input {
     }
     update_permissions(input, allowed);
     // The capture workaround is mouse input too and cannot outlive its original grant.
-    if (const auto epoch = category_epoch(input, permissions::mouse)) {
+    if (const auto epoch = category_epoch(input, permissions::mouse); !input_only && epoch) {
       schedule_input_delay([weak = std::weak_ptr<input_t>(input), epoch = *epoch]() {
         input_worker_scope_t scope;
         if (const auto input = weak.lock(); input && current_epoch(input, permissions::mouse, epoch)) {

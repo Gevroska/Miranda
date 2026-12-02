@@ -820,6 +820,8 @@ namespace video {
     };
 
     display_cycle_t capture_display_cycle(const config_t &config, bool synchronous, int switch_request);
+    /** @brief Observe async viewport publication and retirement while its encoder remains queued for capture. */
+    std::array<bool, 5> capture_async_touch_port_cycle(const std::shared_ptr<platf::display_t> &first, const std::shared_ptr<platf::display_t> &replacement);
     /** @brief Invoke the same detached teardown closure used by encode_run. */
     void detach_encoder_teardown(std::unique_ptr<encode_session_t> session, std::shared_ptr<rtsp_stream::capture_pin_t> pin);
     /** @brief Check whether an actual encoder selection remains for a particular immutable source. */

@@ -25,6 +25,9 @@ namespace proc::catalog {
 
   inline constexpr auto desktop_uuid = "3f0c2e18-d464-5c55-8f77-3d6103fefcc2";  ///< Reserved protocol Desktop identity, never a configured app UUID.
 
+  inline constexpr auto input_only_uuid = "8CB5C136-DA67-4F99-B4A1-F9CD35005CF4";  ///< Exact case expected by Artemis.
+  inline constexpr auto input_only_uuid_canonical = "8cb5c136-da67-4f99-b4a1-f9cd35005cf4";  ///< Canonical comparison form for GameStream selectors.
+
   /**
    * @brief Reproduce legacy CRC signed magnitude with defined arithmetic, excluding zero and INT32_MIN.
    */
@@ -47,7 +50,7 @@ namespace proc::catalog {
   /**
    * @brief Canonicalize an ordinary application UUID, rejecting reserved protocol identities.
    */
-  inline std::optional<std::string> canonical_uuid(std::string value) {
+  inline std::optional<std::string> canonical_uuid(std::string value, bool allow_input_only = false) {
     if (value.size() != 36) {
       return std::nullopt;
     }
@@ -67,9 +70,12 @@ namespace proc::catalog {
       desktop_uuid,
       "8902cb19-674a-403d-a587-41b092e900ba",
       "eaac6159-089a-46a9-9e24-6436885f6610",
-      "8cb5c136-da67-4f99-b4a1-f9cd35005cf4",
+      input_only_uuid_canonical,
       "e16cbe1b-295d-4632-9a76-ec4180c857d3"
     };
+    if (allow_input_only && value == input_only_uuid_canonical) {
+      return value;
+    }
     return reserved.contains(value) ? std::nullopt : std::optional {std::move(value)};
   }
 
@@ -268,6 +274,7 @@ namespace proc::catalog {
     std::vector<int> legacy;  ///< Previously calculated targets in stored array order.
     int maximum = INT32_MAX;  ///< Finite target space, reduced only by fixtures.
     std::optional<std::pair<int, std::string>> active;  ///< Captured active pair reserves authority after deletion.
+    bool reserve_input_only = false;  ///< Reserve a GameStream-only target in the production catalog.
   };
 
   /**
@@ -303,6 +310,9 @@ namespace proc::catalog {
     }
     if (inputs.active && !inputs.active->second.empty()) {
       reserve(inputs.active->first, inputs.active->second);
+    }
+    if (metadata.contains("input-only-id")) {
+      reserve(positive_id(metadata["input-only-id"]), input_only_uuid_canonical);
     }
     auto &apps = tree["apps"];
     std::set<std::string> live_uuids;
@@ -364,11 +374,7 @@ namespace proc::catalog {
         apps[i]["id"] = std::to_string(id);
       }
     }
-    for (auto &app : apps) {
-      if (app.contains("id")) {
-        continue;
-      }
-      const auto uuid = app["uuid"].get<std::string>();
+    const auto allocate = [&](const std::string &uuid) {
       if (ids.size() >= static_cast<std::size_t>(inputs.maximum)) {
         throw error {"apps.id: allocation space exhausted"};
       }
@@ -384,11 +390,21 @@ namespace proc::catalog {
         throw error {"apps.id: allocation space exhausted"};
       }
       reserve(id, uuid);
-      app["id"] = std::to_string(id);
+      return id;
+    };
+    for (auto &app : apps) {
+      if (!app.contains("id")) {
+        app["id"] = std::to_string(allocate(app["uuid"].get<std::string>()));
+      }
+    }
+    if (inputs.reserve_input_only && !metadata.contains("input-only-id")) {
+      metadata["input-only-id"] = allocate(input_only_uuid_canonical);
     }
     auto ledger = json::object();
     for (const auto &[id, uuid] : ids) {
-      ledger[std::to_string(id)] = uuid;
+      if (uuid != input_only_uuid_canonical) {
+        ledger[std::to_string(id)] = uuid;
+      }
     }
     metadata["allocated-ids"] = std::move(ledger);
   }
@@ -487,6 +503,28 @@ namespace proc::catalog {
       }
       retained["prep-cmd"] = std::move(commands);
     }
+  }
+
+  /**
+   * @brief Identify and validate an explicit Input Only selector without changing ordinary video selectors.
+   */
+  inline bool select_input_only(const std::optional<std::string> &numeric, const std::optional<std::string> &uuid, int input_only_id, bool resuming) {
+    const auto canonical = uuid ? canonical_uuid(*uuid, true) : std::nullopt;
+    const auto by_uuid = canonical == input_only_uuid_canonical;
+    const auto by_id = input_only_id > 0 && numeric == std::to_string(input_only_id);
+    if (!by_id && !by_uuid) {
+      return false;
+    }
+    if ((numeric && !by_id && *numeric != "-1") || (uuid && !uuid->empty() && !by_uuid) || (numeric == "-1" && !by_uuid)) {
+      throw error {"Application selectors conflict"};
+    }
+    if (resuming) {
+      throw error {"Input Only requires an explicit launch"};
+    }
+    if (input_only_id <= 0) {
+      throw error {"Input Only is unavailable", 404};
+    }
+    return true;
   }
 
   /**

@@ -18,6 +18,7 @@
 
 // local includes
 #include <src/config.h>
+#include <src/input.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/rtsp.h>
@@ -395,6 +396,55 @@ TEST(VideoCaptureQueueTest, OverflowAndStoppedQueuesPreserveOlderContextsAndSign
       }
     }
   }
+}
+
+TEST(VideoCaptureQueueTest, BothWorkerTeardownsInvalidateOnlyTheirViewportObservations) {
+  for (const bool synchronous : {false, true}) {
+    SCOPED_TRACE(synchronous);
+    video::test_support::capture_queue_t queue {synchronous};
+    auto retired = std::make_shared<safe::mail_raw_t>();
+    auto survivor = std::make_shared<safe::mail_raw_t>();
+    const auto retired_port = retired->event<input::touch_port_t>(mail::touch_port);
+    const auto survivor_port = survivor->event<input::touch_port_t>(mail::touch_port);
+    const input::touch_port_t viewport {{-1920, 0, 1920, 1080, 1920, 1080, -1920, 0}, 3840, 1080, 0.0f, 0.0f, 1.0f, 1.0f, 3840, 1080};
+    retired_port->raise(viewport);
+    survivor_port->raise(viewport);
+    safe::signal_t joined;
+    video::img_event_t images;
+    ASSERT_TRUE(queue.submit({}, retired, &joined, &images));
+
+    queue.finish();
+
+    const auto invalidated = retired_port->view(0ms);
+    ASSERT_TRUE(invalidated);
+    EXPECT_FALSE(static_cast<bool>(*invalidated));
+    const auto retained = survivor_port->view(0ms);
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->offset_x, viewport.offset_x);
+    if (synchronous) {
+      EXPECT_TRUE(joined.peek());
+    } else {
+      EXPECT_FALSE(images->running());
+    }
+  }
+}
+
+TEST(VideoCaptureDisplayTest, AsyncDisplayRetirementInvalidatesGeometryPublishedBeforeCaptureAdoption) {
+  auto first = std::make_shared<inert_display_t>();
+  auto replacement = std::make_shared<inert_display_t>();
+  for (const auto &display : {first, replacement}) {
+    display->width = 1920;
+    display->height = 1080;
+    display->env_width = 3840;
+    display->env_height = 1080;
+  }
+  first->offset_x = -1920;
+  const auto [still_queued, published, cleared, stale_rejected, replaced] = video::test_support::capture_async_touch_port_cycle(first, replacement);
+  EXPECT_TRUE(still_queued);
+  EXPECT_TRUE(published);
+  EXPECT_TRUE(cleared);
+  EXPECT_TRUE(stale_rejected);
+  EXPECT_TRUE(replaced);
 }
 
 TEST(VideoCaptureDisplayTest, BothModesIgnoreManagedSwitchAndBoundFailedReopenWithoutEnumeration) {

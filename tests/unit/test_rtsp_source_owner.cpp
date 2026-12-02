@@ -34,6 +34,7 @@ extern "C" {
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/rtsp.h>
+#include <src/stream.h>
 
 #ifdef _WIN32
   #include <src/platform/windows/source_backend.h>
@@ -1232,7 +1233,7 @@ namespace {
     }));
   }
 
-  TEST_F(RtspSourceOwnerTest, StickyHeartbeatFailureInvalidatesAllAdmissionsAndKeepsCaptureLeaseUntilDrain) {
+  TEST_F(RtspSourceOwnerTest, StickyHeartbeatFailureInvalidatesVideoAdmissionsAndKeepsCaptureLeaseUntilDrain) {
     auto a = token();
     ASSERT_EQ(prepare(a), 200);
     start_media(a);
@@ -1251,6 +1252,46 @@ namespace {
       return !source_snapshot().managed;
     }));
     EXPECT_EQ(backend->cleanups, 1);
+  }
+
+  TEST_F(RtspSourceOwnerTest, SourceHeartbeatFailurePreservesStandaloneInputSlotsAndPendingTokens) {
+    auto standalone_token = token();
+    ASSERT_EQ(prepare_input_only(standalone_token), 200);
+    auto standalone = test_support::claim_input_only_stream(standalone_token);
+    ASSERT_TRUE(standalone);
+
+    auto active_video = token();
+    ASSERT_EQ(prepare(active_video), 200);
+    start_media(active_video);
+    auto viewer = test_support::start_clipboard_stream(active_video->client_uuid, active_video->client_cert);
+    auto attached_token = token(true);
+    ASSERT_EQ(prepare_input_only(attached_token), 200);
+    auto attached = test_support::claim_input_only_stream(attached_token);
+    ASSERT_TRUE(attached);
+    EXPECT_EQ(session_count(), 1);
+    EXPECT_EQ(source_snapshot().media_pins, 1U);
+
+    auto pending = token();
+    ASSERT_EQ(prepare_input_only(pending), 200);
+    backend->heartbeat_failed();
+    test_support::poll_source();
+
+    EXPECT_FALSE(test_support::token_authorized(active_video));
+    EXPECT_EQ(session_count(), 0);
+    EXPECT_EQ(stream::session::state(*attached), stream::session::state_e::STOPPING);
+    EXPECT_EQ(stream::session::state(*standalone), stream::session::state_e::RUNNING);
+    EXPECT_TRUE(test_support::token_authorized(pending));
+    auto admitted_after_failure = test_support::claim_input_only_stream(pending);
+    ASSERT_TRUE(admitted_after_failure);
+    EXPECT_EQ(stream::session::state(*admitted_after_failure), stream::session::state_e::RUNNING);
+
+    test_support::release_media(active_video);
+    ASSERT_TRUE(until([]() {
+      return !source_snapshot().managed;
+    }));
+    stop_application({});
+    EXPECT_EQ(stream::session::state(*standalone), stream::session::state_e::STOPPING);
+    EXPECT_EQ(stream::session::state(*admitted_after_failure), stream::session::state_e::STOPPING);
   }
 
   TEST_F(RtspSourceOwnerTest, RestoreFailureKeepsRecoveryAndCanBeRetriedWithoutReplacingSource) {

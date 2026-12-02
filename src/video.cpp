@@ -9,6 +9,7 @@
 #include <bitset>
 #include <list>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -707,7 +708,15 @@ namespace video {
    */
   struct capture_ctx_t {
     img_event_t images;  ///< Queue of captured images waiting for encode.
+    safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Current per-viewer input geometry observation.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
+  };
+
+  /** @brief The published async display and every mailbox that has observed its geometry. */
+  struct async_display_t {
+    using touch_observer_t = std::weak_ptr<safe::mail_raw_t::event_t<input::touch_port_t>::element_type>;
+    std::weak_ptr<platf::display_t> current;  ///< Capture worker still owns the display.
+    std::set<touch_observer_t, std::owner_less<>> observers;  ///< Includes encoders still waiting in the capture queue.
   };
 
   /**
@@ -720,7 +729,7 @@ namespace video {
 
     safe::signal_t reinit_event;  ///< Reinit event.
     const encoder_t *encoder_p;  ///< Encoder p.
-    sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;  ///< Display wp.
+    sync_util::sync_t<async_display_t> display;  ///< Geometry publication and display retirement use this lock.
   };
 
   /**
@@ -731,8 +740,14 @@ namespace video {
     encode_session_ctx_queue_t encode_session_ctx_queue {30, encode_session_ctx_queue_t::overflow_policy_e::reject};  ///< Encode session ctx queue.
   };
 
+  /** @brief Publish an invalid viewport so repeat readers and the viewer drop cached coordinates. */
+  void invalidate_touch_port(const safe::mail_raw_t::event_t<input::touch_port_t> &event) {
+    event->raise(input::touch_port_t {});
+  }
+
   /** @brief Release a caller's join signal exactly once; resource tickets may outlive that signal. */
   void finish_sync_context(sync_session_ctx_t &ctx) {
+    invalidate_touch_port(ctx.touch_port_events);
     const auto joined = std::exchange(ctx.join_event, nullptr);
     ctx.shutdown_event->raise(true);
     if (joined) {
@@ -740,10 +755,16 @@ namespace video {
     }
   }
 
+  /** @brief End just this viewer's image and geometry observations. */
+  void finish_async_context(const capture_ctx_t &ctx) {
+    invalidate_touch_port(ctx.touch_port_event);
+    ctx.images->stop();
+  }
+
   /** @brief Apply the actual asynchronous producer fence and clean up every rejected context. */
   bool enqueue_capture_context(capture_thread_async_ctx_t &worker, capture_ctx_t ctx) {
     if (!worker.admission.accept(ctx.config) || !worker.capture_ctx_queue->raise(std::move(ctx))) {
-      ctx.images->stop();
+      finish_async_context(ctx);
       return false;
     }
     return true;
@@ -761,12 +782,24 @@ namespace video {
   /** @brief Final asynchronous worker cleanup, including contexts that never reached capture. */
   void finish_capture_worker(safe::queue_t<capture_ctx_t> &queue, std::vector<capture_ctx_t> &contexts) {
     queue.stop();
-    for (auto &ctx : contexts) {
-      ctx.images->stop();
+    for (const auto &ctx : contexts) {
+      finish_async_context(ctx);
     }
-    for (auto &ctx : queue.unsafe()) {
-      ctx.images->stop();
+    for (const auto &ctx : queue.unsafe()) {
+      finish_async_context(ctx);
     }
+  }
+
+  /** @brief Retire the display and all its viewer geometry at the asynchronous publication fence. */
+  void retire_async_display(sync_util::sync_t<async_display_t> &display) {
+    const auto lock = display.lock();
+    display->current.reset();
+    for (const auto &observer : display->observers) {
+      if (const auto event = observer.lock()) {
+        invalidate_touch_port(event);
+      }
+    }
+    display->observers.clear();
   }
 
   /** @brief Final synchronous worker cleanup before the last shared worker reference is released. */
@@ -1744,19 +1777,21 @@ namespace video {
    * @details Capture callbacks share this thread's session queues and reusable image pool.
    *
    * @param capture_ctx_queue Capture context queue.
-   * @param display_wp Weak pointer holder for the active display.
+   * @param display Published display and its geometry observers.
    * @param reinit_event Signal raised while the display is being reinitialized.
    * @param encoder Selected encoder.
    */
   void captureThread(
     std::shared_ptr<safe::queue_t<capture_ctx_t>> capture_ctx_queue,
-    sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
+    sync_util::sync_t<async_display_t> &display,
     safe::signal_t &reinit_event,
     const encoder_t &encoder
   ) {
     std::vector<capture_ctx_t> capture_ctxs;
+    std::shared_ptr<platf::display_t> disp;
 
-    auto fg = util::fail_guard([&capture_ctx_queue, &capture_ctxs]() {
+    auto fg = util::fail_guard([&]() {
+      retire_async_display(display);
       finish_capture_worker(*capture_ctx_queue, capture_ctxs);
     });
 
@@ -1774,11 +1809,10 @@ namespace video {
     // get the most up-to-date list available monitors
     std::vector<std::string> display_names;
     int display_p = -1;
-    std::shared_ptr<platf::display_t> disp;
     if (!prepare_capture_display(disp, capture_config, encoder.platform_formats->dev_type, display_names, display_p, switch_display_event, false)) {
       return;
     }
-    display_wp = disp;
+    display = async_display_t {disp, {}};
 
     constexpr auto capture_buffer_size = 12;
     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
@@ -1884,7 +1918,7 @@ namespace video {
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
 
-      auto push_captured_image_callback = [&capture_ctxs, &capture_ctx_queue, &switch_display_event, &artificial_reinit, &capture_config](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
+      auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) {
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
           if (!capture_ctx->images->running()) {
             capture_ctx = capture_ctxs.erase(capture_ctx);
@@ -1909,13 +1943,14 @@ namespace video {
             return false;
           }
           if (!same_source(capture_config.source, pending->config.source)) {
-            pending->images->stop();
+            finish_async_context(*pending);
             continue;
           }
           capture_ctxs.emplace_back(std::move(*pending));
         }
 
         if (capture_switch_requires_reinit(capture_config, switch_display_event)) {
+          retire_async_display(display);
           artificial_reinit = true;
           return false;
         }
@@ -1931,6 +1966,7 @@ namespace video {
         artificial_reinit = false;
       }
 
+      retire_async_display(display);
       switch (status) {
         case platf::capture_e::reinit:
           {
@@ -1941,10 +1977,8 @@ namespace video {
               img.reset();
             }
 
-            // display_wp is modified in this thread only
-            // Wait for the other shared_ptr's of display to be destroyed.
-            // New displays will only be created in this thread.
-            while (display_wp->use_count() != 1) {
+            // Wait for holders of the retired display to drain before creating its replacement.
+            while (disp.use_count() != 1) {
               // Free images that weren't consumed by the encoders. These can reference the display and prevent
               // the ref count from reaching 1. We do this here rather than on the encoder thread to avoid race
               // conditions where the encoding loop might free a good frame after reinitializing if we capture
@@ -1980,7 +2014,7 @@ namespace video {
               return;
             }
 
-            display_wp = disp;
+            display = async_display_t {disp, {}};
 
             reinit_event.reset();
             continue;
@@ -2757,6 +2791,20 @@ namespace video {
     };
   }
 
+  /** @brief Publish geometry only while this encoder's exact asynchronous display remains current. */
+  bool publish_async_touch_port(sync_util::sync_t<async_display_t> &state, const std::shared_ptr<platf::display_t> &display, const config_t &config, const safe::mail_raw_t::event_t<input::touch_port_t> &event) {
+    const auto lock = state.lock();
+    if (!display || state->current.lock() != display) {
+      return false;
+    }
+    std::erase_if(state->observers, [](const auto &observer) {
+      return observer.expired();
+    });
+    state->observers.emplace(event);
+    event->raise(make_port(display.get(), config));
+    return true;
+  }
+
   /**
    * @brief Create encode device.
    *
@@ -2829,9 +2877,6 @@ namespace video {
       return std::nullopt;
     }
 
-    // absolute mouse coordinates require that the dimensions of the screen are known
-    ctx.touch_port_events->raise(make_port(disp, ctx.config));
-
     // Update client with our current HDR display state
     auto hdr_info = std::make_unique<hdr_info_raw_t>(false);
     if (colorspace_is_hdr(encode_device->colorspace)) {
@@ -2854,6 +2899,7 @@ namespace video {
       return std::nullopt;
     }
 
+    ctx.touch_port_events->raise(make_port(disp, ctx.config));
     encode_session.session = std::move(session);
 
     return encode_session;
@@ -2915,6 +2961,13 @@ namespace video {
     }
 
     std::vector<sync_session_t> synced_sessions;
+    // Invalidate before tearing down the encoder and display, including when a reopen follows.
+    const auto invalidate_viewports = [&] {
+      for (const auto &ctx : synced_session_ctxs) {
+        invalidate_touch_port(ctx->touch_port_events);
+      }
+    };
+    const auto retire_touch_ports = util::fail_guard(invalidate_viewports);
     for (auto &ctx : synced_session_ctxs) {
       auto synced_session = make_synced_session(disp.get(), encoder, *img, *ctx);
       if (!synced_session) {
@@ -2952,8 +3005,7 @@ namespace video {
         KITTY_WHILE_LOOP(auto pos = std::begin(synced_sessions), pos != std::end(synced_sessions), {
           auto ctx = pos->ctx;
           if (ctx->shutdown_event->peek()) {
-            // Let waiting thread know it can delete shutdown_event
-            ctx->join_event->raise(true);
+            finish_sync_context(*ctx);
 
             pos = synced_sessions.erase(pos);
             synced_session_ctxs.erase(std::find_if(std::begin(synced_session_ctxs), std::end(synced_session_ctxs), [&ctx_p = ctx](auto &ctx) {
@@ -2974,6 +3026,7 @@ namespace video {
 
           if (frame_captured && pos->session->convert(*captured_image)) {
             BOOST_LOG(error) << "Could not convert image"sv;
+            invalidate_touch_port(ctx->touch_port_events);
             ctx->shutdown_event->raise(true);
 
             continue;
@@ -2986,6 +3039,7 @@ namespace video {
 
           if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
+            invalidate_touch_port(ctx->touch_port_events);
             ctx->shutdown_event->raise(true);
 
             continue;
@@ -2997,6 +3051,7 @@ namespace video {
         })
 
         if (capture_switch_requires_reinit(capture_config, switch_display_event)) {
+          invalidate_viewports();
           ec = platf::capture_e::reinit;
           return false;
         }
@@ -3066,9 +3121,11 @@ namespace video {
     stream::session_t *channel_data
   ) {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
+    auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
 
     auto images = std::make_shared<img_event_t::element_type>();
-    auto lg = util::fail_guard([&images, &shutdown_event]() {
+    auto lg = util::fail_guard([&]() {
+      invalidate_touch_port(touch_port_event);
       images->stop();
       shutdown_event->raise(true);
     });
@@ -3078,7 +3135,7 @@ namespace video {
       return;
     }
 
-    if (!enqueue_capture_context(*ref.get(), capture_ctx_t {images, config})) {
+    if (!enqueue_capture_context(*ref.get(), capture_ctx_t {images, touch_port_event, config})) {
       return;
     }
 
@@ -3088,7 +3145,6 @@ namespace video {
 
     int frame_nr = 1;
 
-    auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
 
     // Encoding takes place on this thread
@@ -3103,12 +3159,11 @@ namespace video {
       // Wait for the display to be ready
       std::shared_ptr<platf::display_t> display;
       {
-        auto display_lock = ref->display_wp.lock();
-        if (ref->display_wp->expired()) {
+        auto display_lock = ref->display.lock();
+        display = ref->display->current.lock();
+        if (!display) {
           continue;
         }
-
-        display = ref->display_wp->lock();
       }
 
       auto &encoder = *chosen_encoder;
@@ -3118,8 +3173,12 @@ namespace video {
         return;
       }
 
-      // absolute mouse coordinates require that the dimensions of the screen are known
-      touch_port_event->raise(make_port(display.get(), config));
+      if (shutdown_event->peek() || !images->running()) {
+        return;
+      }
+      if (!publish_async_touch_port(ref->display, display, config, touch_port_event)) {
+        continue;
+      }
 
       // Update client with our current HDR display state
       auto hdr_info = std::make_unique<hdr_info_raw_t>(false);
@@ -3143,6 +3202,7 @@ namespace video {
         *ref->encoder_p,
         channel_data
       );
+      invalidate_touch_port(touch_port_event);
     }
   }
 
@@ -3823,7 +3883,7 @@ namespace video {
       if (images) {
         *images = event;
       }
-      return enqueue_capture_context(*impl_->async, capture_ctx_t {std::move(event), std::move(config)});
+      return enqueue_capture_context(*impl_->async, capture_ctx_t {std::move(event), mailbox->event<input::touch_port_t>(mail::touch_port), std::move(config)});
     }
 
     void capture_queue_t::stop() {
@@ -3860,6 +3920,30 @@ namespace video {
         }
       }
       return result;
+    }
+
+    std::array<bool, 5> capture_async_touch_port_cycle(const std::shared_ptr<platf::display_t> &first, const std::shared_ptr<platf::display_t> &replacement) {
+      auto mailbox = std::make_shared<safe::mail_raw_t>();
+      auto port = mailbox->event<input::touch_port_t>(mail::touch_port);
+      capture_thread_async_ctx_t worker;
+      worker.capture_ctx_queue = std::make_shared<safe::queue_t<capture_ctx_t>>();
+      worker.display = async_display_t {first, {}};
+      config_t config {};
+      config.width = 1920;
+      config.height = 1080;
+      const auto queued = enqueue_capture_context(worker, {std::make_shared<img_event_t::element_type>(), port, config});
+      const auto published = publish_async_touch_port(worker.display, first, config, port) && port->view(0ms)->offset_x == first->offset_x;
+
+      retire_async_display(worker.display);
+      const auto after_loss = port->view(0ms);
+      const auto cleared = after_loss && !*after_loss;
+      const auto stale_rejected = !publish_async_touch_port(worker.display, first, config, port);
+
+      const auto pending = worker.capture_ctx_queue->pop(0ms);
+      const auto still_queued = queued && pending && pending->touch_port_event == port;
+      worker.display = async_display_t {replacement, {}};
+      const auto replaced = publish_async_touch_port(worker.display, replacement, config, port) && port->view(0ms)->offset_x == replacement->offset_x;
+      return {still_queued, published, cleared, stale_rejected, replaced};
     }
 
     display_cycle_t capture_display_cycle(const config_t &config, bool synchronous, int switch_request) {
@@ -4058,7 +4142,7 @@ namespace video {
     capture_thread_ctx.capture_thread = std::jthread {
       captureThread,
       capture_thread_ctx.capture_ctx_queue,
-      std::ref(capture_thread_ctx.display_wp),
+      std::ref(capture_thread_ctx.display),
       std::ref(capture_thread_ctx.reinit_event),
       std::ref(*capture_thread_ctx.encoder_p)
     };

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -34,6 +35,9 @@ namespace input {
    */
   void reset(std::shared_ptr<input_t> &input);
 
+  /** @brief Close input gates immediately; reset() subsequently drains and releases the owned state. */
+  void close(const std::shared_ptr<input_t> &input);
+
   /**
    * @brief Close removed categories and wait for their isolated input cleanup barrier.
    * @param input Connection input state; never reused by a reconnect.
@@ -57,6 +61,9 @@ namespace input {
    * streamed application or all streaming sessions are explicitly terminated.
    */
   void terminate_gamepads();
+
+  /** @brief Destroy only controllers affiliated with ordinary video connections and their paused applications. */
+  void terminate_video_gamepads();
 
   /**
    * @brief Destroy virtual gamepads retained for one paired client.
@@ -98,9 +105,11 @@ namespace input {
    * @param mail Mailbox used to exchange messages with worker threads.
    * @param session_id Stable paired-client identity shared by launch and resume connections.
    * @param allowed Explicit current input grants; zero creates a viewer with no input authority.
+   * @param input_only Whether this connection owns no capture or retained controller state.
+   * @param context_alive Optional lifetime gate independent of the authorization and clipboard locks.
    * @return Shared input state bound to the stream mailbox.
    */
-  std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id, permissions::mask_t allowed);
+  std::shared_ptr<input_t> alloc(safe::mail_t mail, std::string session_id, permissions::mask_t allowed, bool input_only = false, std::function<bool()> context_alive = {});
 
 #ifdef SUNSHINE_TESTS
   namespace testing {
@@ -265,6 +274,12 @@ namespace input {
       return width != 0 && height != 0 && env_width != 0 && env_height != 0;
     }
   };
+
+  /**
+   * @brief Bind an attached controller to a non-owning copy of its viewing context's geometry.
+   * @pre Called during initialization before the control transport publishes the input state.
+   */
+  void set_attachment_geometry(const std::shared_ptr<input_t> &input, std::function<std::optional<touch_port_t>()> read_geometry);
 
   /**
    * @brief Scale the ellipse axes according to the provided size.

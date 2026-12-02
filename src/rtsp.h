@@ -29,7 +29,8 @@ namespace platf {
 
 namespace stream {
   struct session_t;
-}
+  class viewing_context_t;
+}  // namespace stream
 
 #ifdef _WIN32
 namespace platf::source_backend {
@@ -93,6 +94,18 @@ namespace rtsp_stream {
   static_assert(sizeof(encrypted_rtsp_header_t) == 24);
   static_assert(offsetof(encrypted_rtsp_header_t, tag) == 8);
 
+  /** @brief The host-selected lifetime and base permission of an admitted connection. */
+  enum class connection_kind_e {
+    video,  ///< An ordinary viewer admitted with effective View.
+    standalone_input,  ///< Explicit Launch authorizes control independent of the viewing context.
+    attached_input  ///< Effective View authorizes control for one contiguous viewing context.
+  };
+
+  /** @brief Return the action grant required for the original connection kind. */
+  constexpr permissions::mask_t required_permission(connection_kind_e kind) {
+    return kind == connection_kind_e::standalone_input ? permissions::launch : permissions::view;
+  }
+
   /**
    * @brief RTSP launch session state shared with stream setup.
    */
@@ -126,6 +139,8 @@ namespace rtsp_stream {
     std::string client_uuid;  ///< Persistent UUID of the authenticated pairing that requested this launch.
     std::string client_cert;  ///< Canonical PEM of the authenticated paired Moonlight client certificate.
     std::uint64_t authorization_revision = 0;  ///< Original authorization revision of this admission.
+    connection_kind_e kind = connection_kind_e::video;  ///< Fixed before the token becomes visible to RTSP.
+    std::shared_ptr<const stream::viewing_context_t> control_context;  ///< Exact active-viewer lifetime for View-only attachment.
     bool cancelled = false;  ///< Token invalidation, accessed only on the RTSP owner thread.
     bool ready = false;  ///< Preparation succeeded before sockets may use this token.
     bool admitted = false;  ///< At most one ANNOUNCE may allocate a stream from this token.
@@ -301,6 +316,12 @@ namespace rtsp_stream {
   void launch_host_app_async(std::string catalog_file, std::string app_uuid, std::function<void(host_launch_result_e)> complete);
 
   /**
+   * @brief Reserve a display-free token using the exact client revision and current viewing context.
+   * @return GameStream status for the admission.
+   */
+  int prepare_input_only(const std::shared_ptr<launch_session_t> &launch_session);
+
+  /**
    * @brief Run a protected operation at the same ordering point as admissions and revocations.
    * @param uuid Original paired UUID.
    * @param cert Exact paired certificate.
@@ -402,6 +423,8 @@ namespace rtsp_stream {
     std::unique_ptr<platf::deinit_t> start_owner();
     /** @brief Install an inert RUNNING slot in the real owner to exercise exact stream authorization. */
     std::unique_ptr<platf::deinit_t> start_clipboard_stream(std::string uuid, std::string cert);
+    /** @brief Claim an inert controller through the production token and slot lifecycle. */
+    std::shared_ptr<stream::session_t> claim_input_only_stream(const std::shared_ptr<launch_session_t> &launch);
     /**
      * @brief Observe real owner ordering boundaries for deterministic race tests.
      * @param hook Boundary observer, or empty to remove it.
