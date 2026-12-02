@@ -117,6 +117,9 @@ namespace platf::nonary {
       if (client_type == LI_CTYPE_NINTENDO && (available & lvg::profile_bit(lvg::profile::switch_pro))) {
         return lvg::profile::switch_pro;
       }
+      if (client_type == LI_CTYPE_XBOX && (available & lvg::profile_bit(lvg::profile::xbox_series))) {
+        return lvg::profile::xbox_series;
+      }
       if ((client_type == LI_CTYPE_PS || prefer_playstation) && (available & playstation)) {
         available &= playstation;
       }
@@ -385,7 +388,7 @@ namespace platf::nonary {
     }
     const auto index = static_cast<std::uint32_t>(nr);
     auto report = input_report(index, state);
-    if (is_playstation(slot->selected_profile) && ((report.buttons & lvg::misc) || (back_as_touchpad_click && (report.buttons & lvg::back)))) {
+    if (is_playstation(slot->selected_profile) && back_as_touchpad_click && (report.buttons & lvg::back)) {
       report.buttons |= lvg::touchpad;
     }
     if (slot->restore_controller(index) && slot->device.submit_input_state(report) == ERROR_DEVICE_REMOVED) {
@@ -414,6 +417,9 @@ namespace platf::nonary {
           slot->touches = contacts;
         } else if (status == ERROR_DEVICE_REMOVED) {
           slot->recovery.child_removed();
+        } else {
+          // VHF can reject the report after the driver changed its logical contact state.
+          slot->cancel_previous_touches = true;
         }
       }
     }

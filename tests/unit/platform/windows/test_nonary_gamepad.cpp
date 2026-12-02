@@ -53,7 +53,8 @@ TEST(NonaryGamepadTest, SelectsExplicitAndAutomaticProfilesUsingTheDriverMask) {
   EXPECT_EQ(platf::nonary::choose_profile("xseries", LI_CTYPE_NINTENDO, available), profile::xbox_series);
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_PS, available), profile::dualshock_4);
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_PS, xbox_only | ds5_only), profile::dualsense);
-  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_XBOX, available, true), profile::dualshock_4);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_XBOX, available, true), profile::xbox_series);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_UNKNOWN, available, true), profile::dualshock_4);
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_NINTENDO, available, true), profile::switch_pro);
   EXPECT_EQ(platf::nonary::choose_profile("ds5", LI_CTYPE_XBOX, available), profile::dualsense);
   EXPECT_EQ(platf::nonary::choose_profile("ds4", LI_CTYPE_XBOX, ds5_only), std::nullopt);
