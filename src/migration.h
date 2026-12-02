@@ -7,6 +7,7 @@
 // standard includes
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -38,6 +39,7 @@ namespace migration {
     predecessor_environment,
     predecessor_fps,
     predecessor_dimensions,
+    asset_path_omitted,
   };
 
   /**
@@ -79,4 +81,70 @@ namespace migration {
     const std::optional<std::filesystem::path> &settings,
     const std::optional<std::filesystem::path> &applications
   );
+
+  enum class import_status {
+    staged,
+    committed,
+    abandoned,
+    inactive,
+    invalid_preview,
+    unsupported_storage,
+    destination_exists,
+    prepare_failed,
+    stage_changed,
+    publish_failed,
+    cleanup_failed,
+  };
+
+  struct stage_result;
+
+  /**
+   * @brief Own a staged two-file import until its directory is published or abandoned.
+   * @details The installer owns the trusted parent throughout this object's lifetime. Operations
+   * on one instance require caller serialization. After interruption an uncommitted sibling is inert.
+   */
+  class staged_import {
+    struct storage;
+    std::unique_ptr<storage> data;
+
+    explicit staged_import(std::unique_ptr<storage> data);
+    friend stage_result stage_import(const preview_result &, const std::filesystem::path &);
+
+  public:
+    ~staged_import();
+    staged_import(const staged_import &) = delete;
+    staged_import &operator=(const staged_import &) = delete;
+
+    /** @brief Publish both flushed files as one new directory, without replacing an existing entry. */
+    import_status commit();
+
+    /** @brief Remove owned staging entries only. Retain unexpected entries for inspection. */
+    import_status abandon() noexcept;
+  };
+
+  /** @brief Staging result, including preview diagnostics and any additional qualification findings. */
+  struct stage_result {
+    import_status status = import_status::invalid_preview;  ///< A staged result owns the uncommitted transaction.
+    std::unique_ptr<staged_import> transaction;  ///< Ownership of a successfully staged transaction.
+    std::vector<issue> issues;  ///< Original preview diagnostics and any staged omissions.
+  };
+
+  /**
+   * @brief Stage reviewed settings and applications for a fresh local NTFS Miranda config directory.
+   * @details The destination must be absent under an absolute, trusted, installer-owned existing parent.
+   * Both candidate documents are required. Staged data remains outside the final name until commit.
+   * An installer treats only a successful commit as a completed import. Abandonment after a process
+   * interruption requires later inspection of the inactive staging directory by the installer.
+   */
+  stage_result stage_import(const preview_result &source, const std::filesystem::path &destination);
+
+#if defined(_WIN32) && defined(SUNSHINE_TESTS)
+  namespace test_support {
+    /** @brief Override second-file preparation on the current thread for failure tests. */
+    void set_apps_write_hook(bool (*hook)(const std::filesystem::path &));
+
+    /** @brief Observe the final no-replace rename boundary on the current thread. */
+    void set_import_publish_hook(void (*hook)(const std::filesystem::path &));
+  }  // namespace test_support
+#endif
 }  // namespace migration
