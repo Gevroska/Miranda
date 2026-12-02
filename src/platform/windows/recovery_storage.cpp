@@ -97,6 +97,11 @@ namespace platf::recovery_storage {
       return mode == mode_e::native_only || mode == mode_e::recovery_managed;
     }
 
+    bool compatible_journal_attributes(DWORD attributes) {
+      // The state replacement writer refuses both attributes. Directories can pass them to new children.
+      return !(attributes & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_ENCRYPTED));
+    }
+
     std::array<std::uint8_t, manifest_size> encode_manifest(const installation_t &manifest) {
       std::array<std::uint8_t, manifest_size> bytes {};
       std::ranges::copy(manifest_family, bytes.begin());
@@ -707,7 +712,7 @@ namespace platf::recovery_storage {
       if (!snapshot) {
         return std::unexpected(snapshot.error());
       }
-      if (snapshot->id.volume_serial != parent.snapshot.id.volume_serial) {
+      if (snapshot->id.volume_serial != parent.snapshot.id.volume_serial || !compatible_journal_attributes(snapshot->attributes)) {
         return std::unexpected(error_e::unsafe);
       }
       result.snapshot = std::move(*snapshot);
@@ -725,7 +730,7 @@ namespace platf::recovery_storage {
         return std::unexpected(error_e::unreadable);
       }
       const auto created = observe_leaf(writer->get(), directory, fixture_sid);
-      if (!created || created->size != 0) {
+      if (!created || created->size != 0 || !compatible_journal_attributes(created->attributes)) {
         return std::unexpected(error_e::unsafe);
       }
 
@@ -946,6 +951,10 @@ namespace {
     if (!registry || !directories || !key_security || !file_security || FAILED(CoCreateGuid(&guid))) {
       return std::unexpected(failure::unavailable);
     }
+    const auto program_data_index = directories->size() - 1;
+    if (!compatible_journal_attributes(directories->back().snapshot.attributes)) {
+      return std::unexpected(failure::incompatible_storage);
+    }
     installation_t install {mode, std::bit_cast<decltype(installation_t::deployment_id)>(guid), {}};
     if (!nonzero(install.deployment_id)) {
       return std::unexpected(failure::unavailable);
@@ -995,6 +1004,11 @@ namespace {
 
     const auto reopened = open_directories(inputs, *program_data, fixture_sid);
     if (!reopened || !directory_chains_match(*directories, *reopened, fixture_sid) || !has_only_journal(reopened->back())) {
+      return std::unexpected(failure::incomplete);
+    }
+    if (!std::ranges::all_of(reopened->begin() + program_data_index, reopened->end(), [](const directory_t &entry) {
+          return compatible_journal_attributes(entry.snapshot.attributes);
+        })) {
       return std::unexpected(failure::incomplete);
     }
     const auto leaf_again = open_leaf(reopened->back());

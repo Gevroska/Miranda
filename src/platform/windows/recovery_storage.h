@@ -74,6 +74,7 @@ namespace platf::recovery_storage {
     invalid_mode,  ///< The requested mode is outside the manifest format.
     existing_unverified,  ///< A fixed name is occupied or the prior recovery state cannot be established.
     unavailable,  ///< A required trusted origin or platform facility was unavailable before reservation.
+    incompatible_storage,  ///< The ProgramData directory would pass unsupported NTFS attributes to new journal storage.
     incomplete,  ///< Provisioning owns the reservation but stopped before publishing a manifest.
     publication_uncertain  ///< Publication was attempted and its result or durability could not be verified.
   };

@@ -142,6 +142,16 @@ namespace {
     return native_handle_t {handle == INVALID_HANDLE_VALUE ? nullptr : handle};
   }
 
+  DWORD compress_fixture_object(const fs::path &path) {
+    const auto handle = open_existing(path, GENERIC_READ | GENERIC_WRITE);
+    if (!handle) {
+      return GetLastError();
+    }
+    USHORT format = COMPRESSION_FORMAT_DEFAULT;
+    DWORD returned {};
+    return DeviceIoControl(handle.get(), FSCTL_SET_COMPRESSION, &format, sizeof(format), nullptr, 0, &returned, nullptr) ? ERROR_SUCCESS : GetLastError();
+  }
+
   bool set_fixture_junction(const fs::path &path, const fs::path &target) {
     // A junction within the private NTFS fixture exercises reparse handling without symlink privileges.
     struct {
@@ -316,6 +326,16 @@ namespace {
       EXPECT_EQ(leaf.error(), error);
     }
 
+    void require_compressible_fixture() const {
+      const auto directory = open_existing(roots.program_data);
+      ASSERT_TRUE(directory);
+      DWORD volume_flags {};
+      ASSERT_TRUE(GetVolumeInformationByHandleW(directory.get(), nullptr, 0, nullptr, nullptr, &volume_flags, nullptr, 0)) << GetLastError();
+      if (!(volume_flags & FILE_FILE_COMPRESSION)) {
+        GTEST_SKIP() << "The private NTFS fixture volume must support compression";
+      }
+    }
+
     test::roots_t roots;
     registry_handle_t anchor, software, product, recovery;
     bool directory_created {};
@@ -391,6 +411,30 @@ namespace {
     const auto reopened = open_existing(product_path());
     ASSERT_TRUE(reopened);
     EXPECT_EQ(file_id(reopened.get()), original_id);
+  }
+
+  TEST_F(RecoveryProvisionTest, RefusesCompressedProgramDataBeforeReservingInstallation) {
+    ASSERT_NO_FATAL_FAILURE(require_compressible_fixture());
+    if (IsSkipped()) {
+      return;
+    }
+    ASSERT_EQ(compress_fixture_object(roots.program_data), ERROR_SUCCESS);
+    const auto attributes = GetFileAttributesW(roots.program_data.c_str());
+    ASSERT_NE(attributes, INVALID_FILE_ATTRIBUTES);
+    ASSERT_NE(attributes & FILE_ATTRIBUTE_COMPRESSED, 0u);
+    FILETIME before {};
+    ASSERT_EQ(RegQueryInfoKeyW(software.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &before), ERROR_SUCCESS);
+    refuses(error_e::no_install_record);
+    ASSERT_FALSE(fs::exists(product_path()));
+
+    refuses_provision(provision_error_e::incompatible_storage);
+
+    FILETIME after {};
+    ASSERT_EQ(RegQueryInfoKeyW(software.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &after), ERROR_SUCCESS);
+    EXPECT_EQ(CompareFileTime(&before, &after), 0);
+    refuses(error_e::no_install_record);
+    EXPECT_FALSE(fs::exists(product_path()));
+    EXPECT_EQ(GetFileAttributesW(roots.program_data.c_str()), attributes);
   }
 
   TEST_F(RecoveryProvisionTest, RefusesAProductPathReparsePointWithoutTouchingTheTarget) {
@@ -844,6 +888,29 @@ namespace {
     ASSERT_FALSE(refused);
     EXPECT_EQ(refused.error(), provision_error_e::existing_unverified);
     check_unchanged(unsupported);
+  }
+
+  TEST_F(RecoveryStorageTest, ExistingCompressedJournalIsObservedWithoutRepairOrModeChange) {
+    ASSERT_NO_FATAL_FAILURE(require_compressible_fixture());
+    if (IsSkipped()) {
+      return;
+    }
+    ASSERT_EQ(write_manifest(manifest(mode_e::recovery_managed)), ERROR_SUCCESS);
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl(), "retained state"));
+    ASSERT_EQ(compress_fixture_object(journal_path()), ERROR_SUCCESS);
+    const auto attributes = GetFileAttributesW(journal_path().c_str());
+    ASSERT_NE(attributes, INVALID_FILE_ATTRIBUTES);
+    ASSERT_NE(attributes & FILE_ATTRIBUTE_COMPRESSED, 0u);
+    const auto before = test::inspect_provisioned_leaf(roots);
+    ASSERT_TRUE(before);
+
+    const auto existing = test::provision(roots, mode_e::native_only);
+    ASSERT_TRUE(existing) << static_cast<int>(existing.error());
+    EXPECT_EQ(existing->disposition, provision_disposition_e::already_provisioned);
+    EXPECT_EQ(existing->leaf.installation, before->installation);
+    EXPECT_EQ(existing->leaf.journal_id, before->journal_id);
+    EXPECT_EQ(GetFileAttributesW(journal_path().c_str()), attributes);
+    EXPECT_EQ(read_file(journal_path()), "retained state");
   }
 }  // namespace
 #endif
