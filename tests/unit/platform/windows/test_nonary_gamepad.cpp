@@ -41,7 +41,9 @@ TEST(NonaryGamepadTest, SelectsExplicitAndAutomaticProfilesUsingTheDriverMask) {
   using lvg::profile;
   const auto xbox_only = lvg::profile_bit(profile::xbox_series);
   const auto switch_only = lvg::profile_bit(profile::switch_pro);
-  const auto available = xbox_only | switch_only;
+  const auto ds4_only = lvg::profile_bit(profile::dualshock_4);
+  const auto ds5_only = lvg::profile_bit(profile::dualsense);
+  const auto available = xbox_only | switch_only | ds4_only | ds5_only;
 
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_NINTENDO, available), profile::switch_pro);
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_XBOX, available), profile::xbox_series);
@@ -49,6 +51,13 @@ TEST(NonaryGamepadTest, SelectsExplicitAndAutomaticProfilesUsingTheDriverMask) {
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_XBOX, switch_only), profile::switch_pro);
   EXPECT_EQ(platf::nonary::choose_profile("switch", LI_CTYPE_XBOX, available), profile::switch_pro);
   EXPECT_EQ(platf::nonary::choose_profile("xseries", LI_CTYPE_NINTENDO, available), profile::xbox_series);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_PS, available), profile::dualshock_4);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_PS, xbox_only | ds5_only), profile::dualsense);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_XBOX, available, true), profile::xbox_series);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_UNKNOWN, available, true), profile::dualshock_4);
+  EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_NINTENDO, available, true), profile::switch_pro);
+  EXPECT_EQ(platf::nonary::choose_profile("ds5", LI_CTYPE_XBOX, available), profile::dualsense);
+  EXPECT_EQ(platf::nonary::choose_profile("ds4", LI_CTYPE_XBOX, ds5_only), std::nullopt);
   EXPECT_EQ(platf::nonary::choose_profile("switch", LI_CTYPE_NINTENDO, xbox_only), std::nullopt);
   EXPECT_EQ(platf::nonary::choose_profile("auto", LI_CTYPE_UNKNOWN, 0), std::nullopt);
 }
@@ -83,6 +92,49 @@ TEST(NonaryGamepadTest, NormalizesMotionAndBatteryForTheDriver) {
   const auto not_charging = platf::nonary::battery_report(2, battery);
   EXPECT_EQ(not_charging.flags, static_cast<std::uint8_t>(lvg::battery_state::not_charging));
   EXPECT_EQ(not_charging.percent, LI_BATTERY_PERCENTAGE_UNKNOWN);
+}
+
+TEST(NonaryGamepadTest, PreservesTheTwoTouchIdentitiesAndCancelsContacts) {
+  platf::nonary::touch_contacts_t contacts;
+  platf::gamepad_touch_t touch {{5, 0}, LI_TOUCH_EVENT_MOVE, 998, -0.5f, 1.5f, 0.5f};
+  EXPECT_FALSE(contacts.active());
+  EXPECT_EQ(contacts.update(5, touch), std::nullopt);
+
+  touch.eventType = LI_TOUCH_EVENT_DOWN;
+  const auto first = contacts.update(5, touch);
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->header.size, sizeof(*first));
+  EXPECT_EQ(first->controller_id, 5);
+  EXPECT_EQ(first->contact_index, 0);
+  EXPECT_EQ(first->x, 0);
+  EXPECT_EQ(first->y, 65535);
+  EXPECT_EQ(first->pressure, 32768);
+  EXPECT_TRUE(contacts.active());
+
+  touch.pointerId = 24;
+  const auto second = contacts.update(5, touch);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(second->contact_index, 1);
+  touch.pointerId = 37;
+  EXPECT_EQ(contacts.update(5, touch), std::nullopt);
+
+  touch.eventType = LI_TOUCH_EVENT_UP;
+  touch.pointerId = 998;
+  const auto up = contacts.update(5, touch);
+  ASSERT_TRUE(up);
+  EXPECT_EQ(up->contact_index, 0);
+  EXPECT_EQ(up->event_type, static_cast<std::uint8_t>(lvg::touch_event::up));
+  touch.eventType = LI_TOUCH_EVENT_DOWN;
+  touch.pointerId = 37;
+  const auto replacement = contacts.update(5, touch);
+  ASSERT_TRUE(replacement);
+  EXPECT_EQ(replacement->contact_index, 0);
+
+  touch.eventType = LI_TOUCH_EVENT_CANCEL_ALL;
+  const auto cancel = contacts.update(5, touch);
+  ASSERT_TRUE(cancel);
+  EXPECT_EQ(cancel->event_type, static_cast<std::uint8_t>(lvg::touch_event::cancel_all));
+  EXPECT_FALSE(contacts.active());
 }
 
 TEST(NonaryGamepadTest, RetriesARemovedControllerOnlyAfterTheRetryInterval) {

@@ -32,13 +32,26 @@ namespace platf::nonary {
   lvg::input_state_request input_report(std::uint32_t index, const gamepad_state_t &state);
 
   /** @brief Select an implemented profile that the connected driver reported as available. */
-  std::optional<lvg::profile> choose_profile(std::string_view configured, std::uint8_t client_type, lvg::profile_mask_t available);
+  std::optional<lvg::profile> choose_profile(std::string_view configured, std::uint8_t client_type, lvg::profile_mask_t available, bool prefer_playstation = false);
 
   /** @brief Translate a known motion kind to the Nonary ABI's signed milli-units. */
   std::optional<lvg::motion_state_request> motion_report(std::uint32_t index, const gamepad_motion_t &motion);
 
   /** @brief Translate Moonlight's battery state and percentage to the driver ABI. */
   lvg::battery_state_request battery_report(std::uint32_t index, const gamepad_battery_t &battery);
+
+  /** @brief Translate client pointer identities to the two contact indices on a PlayStation pad. */
+  class touch_contacts_t {
+  public:
+    /** @brief Build a report for a valid contact transition and update the logical indices. */
+    std::optional<lvg::touch_state_request> update(std::uint32_t index, const gamepad_touch_t &touch);
+
+    /** @brief Check whether the emulated pad may still have active contacts. */
+    bool active() const;
+
+  private:
+    std::array<std::optional<std::uint32_t>, 2> _pointers;  ///< Active client identity at each driver contact index.
+  };
 
   /** @brief Bound retries while the driver removes the old child after host resume. */
   class removal_recovery_t {
@@ -77,21 +90,22 @@ namespace platf::nonary {
   /** @brief Own the exact driver connection and feedback destination for each controller. */
   class gamepads_t {
   public:
-    /** @brief Query the connected driver's Xbox Series and Switch Pro profile availability. */
+    /** @brief Query the connected driver's supported profile availability. */
     static std::vector<supported_gamepad_t> supported_gamepads();
 
-    /** @brief Check whether the configured policy can use Switch Pro motion. */
-    static bool supports_motion(std::string_view configured);
+    /** @brief Check whether the selected policy can use the protocol's controller extensions. */
+    static bool supports_extensions(std::string_view configured);
 
     /**
      * @brief Create the selected controller and attach its feedback destination.
      * @param id Global slot and client-relative controller index.
      * @param configured Selected host profile or automatic selection.
      * @param metadata Client type and input capabilities.
+     * @param prefer_playstation Whether the configured heuristics prefer PlayStation emulation for this client.
      * @param feedback Destination queue for this client's feedback.
      * @return True when the driver created the controller.
      */
-    bool allocate(const gamepad_id_t &id, std::string_view configured, const gamepad_arrival_t &metadata, feedback_queue_t feedback);
+    bool allocate(const gamepad_id_t &id, std::string_view configured, const gamepad_arrival_t &metadata, bool prefer_playstation, feedback_queue_t feedback);
 
     /** @brief Change the feedback destination or refresh capabilities of a retained controller. */
     bool rebind(const gamepad_id_t &id, feedback_queue_t feedback, const gamepad_arrival_t *arrival);
@@ -100,12 +114,15 @@ namespace platf::nonary {
     bool release(int nr);
 
     /** @brief Submit gamepad state if this backend owns the slot. */
-    bool update(int nr, const gamepad_state_t &state);
+    bool update(int nr, const gamepad_state_t &state, bool back_as_touchpad_click);
 
-    /** @brief Submit Switch Pro motion if the backend owns the addressed slot. */
+    /** @brief Submit touch to a supported controller if the backend owns the addressed slot. */
+    bool touch(const gamepad_touch_t &touch);
+
+    /** @brief Submit motion to a supported controller if the backend owns the addressed slot. */
     bool motion(const gamepad_motion_t &motion);
 
-    /** @brief Submit Switch Pro battery state if the backend owns the addressed slot. */
+    /** @brief Submit battery state to a supported controller if the backend owns the addressed slot. */
     bool battery(const gamepad_battery_t &battery);
 
   private:
@@ -116,12 +133,17 @@ namespace platf::nonary {
       /** @brief Request motion events reported as available by the connected client. */
       void request_motion() const;
 
+      /** @brief Clear any old touch state before accepting contact events from a rebound client. */
+      bool clear_rebound_touches(std::uint32_t index);
+
       lvg::client device;  ///< Exclusive client-side ownership handle for this virtual controller.
       lvg::profile selected_profile {};  ///< Profile that belongs to this slot across rebind and resume.
       std::uint8_t client_index {};  ///< Index understood by the current feedback recipient.
       std::uint16_t client_capabilities {};  ///< Client motion capabilities for feedback.
       feedback_queue_t feedback;  ///< Feedback queue for the current client.
       removal_recovery_t recovery;  ///< Bounded re-creation while the logical controller is retained.
+      touch_contacts_t touches;  ///< Contact ownership for the current transport.
+      bool cancel_previous_touches = false;  ///< Require a neutral touch report after feedback rebind.
     };
 
     /** @brief Poll active slots until the input context is stopping. */

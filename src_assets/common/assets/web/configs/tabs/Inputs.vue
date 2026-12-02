@@ -74,7 +74,7 @@ const keybindingPairs = ref(parseKeybindings(config.value.keybindings))
 
 const driverProfiles = new Map([
   ['vigembus', new Set(['auto', 'x360', 'ds4'])],
-  ['nonary', new Set(['auto', 'xseries', 'switch'])],
+  ['nonary', new Set(['auto', 'xseries', 'ds4', 'ds5', 'switch'])],
 ])
 const selectedDriverProfiles = computed(() => props.platform === 'windows' ? driverProfiles.get(config.value.gamepad_driver) : undefined)
 const profileAvailable = profile => selectedDriverProfiles.value?.has(profile) ?? true
@@ -199,7 +199,7 @@ watch(
                   ></Checkbox>
                 </template>
                 <!-- Virtual HID option: Controller MAC randomization -->
-                <template v-if="config.gamepad_driver !== 'vigembus' && (config.gamepad === 'ds4' || config.gamepad === 'ds5' || config.gamepad === 'auto')">
+                <template v-if="!selectedDriverProfiles && (config.gamepad === 'ds4' || config.gamepad === 'ds5' || config.gamepad === 'auto')">
                   <Checkbox class="mb-3"
                             id="virtualhid_randomize_mac"
                             locale-prefix="config"

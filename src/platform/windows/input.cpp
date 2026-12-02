@@ -961,7 +961,9 @@ namespace platf {
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
     auto raw = (input_raw_t *) input.get();
     if (raw->nonary_gamepads) {
-      return raw->nonary_gamepads->allocate(id, config::input.gamepad, metadata, std::move(feedback_queue)) ? 0 : -1;
+      const auto prefer_playstation = (config::input.motion_as_ds4 && (metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO))) ||
+                                      (config::input.touchpad_as_ds4 && (metadata.capabilities & LI_CCAP_TOUCHPAD));
+      return raw->nonary_gamepads->allocate(id, config::input.gamepad, metadata, prefer_playstation, std::move(feedback_queue)) ? 0 : -1;
     }
     const auto use_virtualhid = should_use_virtualhid_gamepads(*raw);
 
@@ -1312,7 +1314,7 @@ namespace platf {
    */
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
     auto raw = (input_raw_t *) input.get();
-    if (raw->nonary_gamepads && raw->nonary_gamepads->update(nr, gamepad_state)) {
+    if (raw->nonary_gamepads && raw->nonary_gamepads->update(nr, gamepad_state, config::input.ds4_back_as_touchpad_click)) {
       return;
     }
     if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
@@ -1493,6 +1495,9 @@ namespace platf {
    */
   void gamepad_touch(input_t &input, const gamepad_touch_t &touch) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->nonary_gamepads && raw->nonary_gamepads->touch(touch)) {
+      return;
+    }
     if (virtualhid::has_gamepad(raw->virtualhid, touch.id.globalIndex)) {
       virtualhid::gamepad_touch(raw->virtualhid, touch);
       return;
@@ -1650,7 +1655,7 @@ namespace platf {
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = 0;
 
-    if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONARY ? nonary::gamepads_t::supports_motion(config::input.gamepad) : virtualhid::configured_gamepad_supports_controller_extensions())) {
+    if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONARY ? nonary::gamepads_t::supports_extensions(config::input.gamepad) : virtualhid::configured_gamepad_supports_controller_extensions())) {
       caps |= platform_caps::controller_touch;
     }
 
