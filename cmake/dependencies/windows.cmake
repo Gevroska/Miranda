@@ -1,5 +1,14 @@
 # windows specific dependencies
 
+# Build the MIT-licensed Nonary userspace client. Driver packages are qualified separately.
+include(FetchContent)
+FetchContent_Declare(
+    nonary_sdk
+    URL https://codeload.github.com/Nonary/libvirtualgamepad/tar.gz/93dc007a608b341aa998378221f8958f045ee7f2
+    URL_HASH SHA256=35DFA03E57332D3F8834F005B777C0500DD5AEC4984CC97A5524A4E3C22AC08B
+    SOURCE_SUBDIR client)
+FetchContent_MakeAvailable(nonary_sdk)
+
 # MinHook setup - use installed minhook for AMD64, otherwise download minhook-detours for ARM64
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64")
     # Make sure MinHook is installed for x86/x64
@@ -12,8 +21,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64")
 else()
     # Download pre-built minhook-detours for ARM64
     message(STATUS "Downloading minhook-detours pre-built binaries for ARM64")
-    include(FetchContent)
-
     FetchContent_Declare(
         minhook-detours
         URL      https://github.com/m417z/minhook-detours/releases/download/v1.0.6/minhook-detours-1.0.6.zip

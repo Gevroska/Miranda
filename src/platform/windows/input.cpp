@@ -32,6 +32,7 @@
 // local includes
 #include "input.h"
 #include "misc.h"
+#include "nonary_gamepad.h"
 #include "src/config.h"
 #include "src/globals.h"
 #include "src/logging.h"
@@ -812,6 +813,7 @@ namespace platf {
   struct input_raw_t {
     virtualhid::input_context_t virtualhid;  ///< libvirtualhid input context.
     std::unique_ptr<vigem_t> vigem;  ///< ViGEm fallback context.
+    std::unique_ptr<nonary::gamepads_t> nonary_gamepads;  ///< Nonary gamepads and their exact feedback routing.
   };
 
   /**
@@ -851,7 +853,10 @@ namespace platf {
   input_t input() {
     input_t result {new input_raw_t {}};
 
-    if (auto &raw = *result; config::input.controller && !should_use_virtualhid_gamepads(raw) && virtualhid::should_try_vigembus_fallback(config::input.gamepad, false, config::input.gamepad_driver)) {
+    auto &raw = *result;
+    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONARY) {
+      raw.nonary_gamepads = std::make_unique<nonary::gamepads_t>();
+    } else if (config::input.controller && !should_use_virtualhid_gamepads(raw) && virtualhid::should_try_vigembus_fallback(config::input.gamepad, false, config::input.gamepad_driver)) {
       if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
         BOOST_LOG(info) << "ViGEmBus is selected as the only virtual gamepad driver"sv;
       } else if (raw.virtualhid.runtime && raw.virtualhid.runtime->capabilities().supports_gamepad) {
@@ -955,6 +960,9 @@ namespace platf {
 
   int alloc_gamepad(input_t &input, const gamepad_id_t &id, const gamepad_arrival_t &metadata, feedback_queue_t feedback_queue) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->nonary_gamepads) {
+      return raw->nonary_gamepads->allocate(id, std::move(feedback_queue)) ? 0 : -1;
+    }
     const auto use_virtualhid = should_use_virtualhid_gamepads(*raw);
 
     if (use_virtualhid && virtualhid::alloc_gamepad(raw->virtualhid, id, metadata, feedback_queue) == 0) {
@@ -1019,6 +1027,10 @@ namespace platf {
   int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue) {
     auto raw = (input_raw_t *) input.get();
 
+    if (raw->nonary_gamepads && raw->nonary_gamepads->rebind(id, feedback_queue)) {
+      return 0;
+    }
+
     if (virtualhid::has_gamepad(raw->virtualhid, id.globalIndex)) {
       return virtualhid::rebind_gamepad(raw->virtualhid, id, std::move(feedback_queue));
     }
@@ -1032,6 +1044,10 @@ namespace platf {
 
   void free_gamepad(input_t &input, int nr) {
     auto raw = (input_raw_t *) input.get();
+
+    if (raw->nonary_gamepads && raw->nonary_gamepads->release(nr)) {
+      return;
+    }
 
     if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
       virtualhid::free_gamepad(raw->virtualhid, nr);
@@ -1296,6 +1312,9 @@ namespace platf {
    */
   void gamepad_update(input_t &input, int nr, const gamepad_state_t &gamepad_state) {
     auto raw = (input_raw_t *) input.get();
+    if (raw->nonary_gamepads && raw->nonary_gamepads->update(nr, gamepad_state)) {
+      return;
+    }
     if (virtualhid::has_gamepad(raw->virtualhid, nr)) {
       virtualhid::gamepad_update(raw->virtualhid, nr, gamepad_state);
       return;
@@ -1584,6 +1603,13 @@ namespace platf {
       return gps;
     }
 
+    if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_NONARY) {
+      const auto available = nonary::gamepads_t::supports_xbox_series();
+      const auto reason = available ? "" : "gamepads.nonary-not-available";
+      gps = {{"auto", available, reason}, {"xseries", available, reason}};
+      return gps;
+    }
+
     if (config::input.gamepad_driver == config::GAMEPAD_DRIVER_VIGEMBUS) {
       gps = vigembus_supported_gamepads(raw->vigem != nullptr);
       return gps;
@@ -1620,7 +1646,7 @@ namespace platf {
   platform_caps::caps_t get_capabilities() {
     platform_caps::caps_t caps = 0;
 
-    if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && virtualhid::configured_gamepad_supports_controller_extensions()) {
+    if (config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONE && config::input.gamepad_driver != config::GAMEPAD_DRIVER_NONARY && virtualhid::configured_gamepad_supports_controller_extensions()) {
       caps |= platform_caps::controller_touch;
     }
 
