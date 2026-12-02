@@ -583,6 +583,11 @@ namespace migration {
           if (in(choice->second, value)) {
             return std::string {value};
           }
+          if (!value.empty() && in("dd_resolution_option dd_refresh_rate_option dd_hdr_option", field)) {
+            // Both runtime converters disable these options for unknown nonempty values.
+            report.add(issue_code::invalid_value, field);
+            return "disabled";
+          }
         }
       }
       report.add(issue_code::invalid_value, field);

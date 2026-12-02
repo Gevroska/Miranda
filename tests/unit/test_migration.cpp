@@ -255,6 +255,37 @@ TEST(MigrationPreview, ReportsApolloCommandEnvironmentDifferencesWithoutChanging
   EXPECT_FALSE(has_issue(sunshine, document::settings, issue_code::predecessor_dimensions, 1, "global_prep_cmd[1].do"));
 }
 
+TEST(MigrationPreview, PreservesDisplayFallbacksForUnknownNonemptyValues) {
+  constexpr auto settings =
+    "dd_resolution_option = auto # comment\n"
+    "dd_refresh_rate_option = manual\t\n"
+    "dd_hdr_option = unknown\n"sv;
+  constexpr auto skipped_settings =
+    "dd_resolution_option=\n"
+    "dd_refresh_rate_option=\n"
+    "dd_hdr_option=\n"sv;
+  constexpr std::string_view fields[] {"dd_resolution_option", "dd_refresh_rate_option", "dd_hdr_option"};
+  const auto original = config::parse_config(settings);
+  ASSERT_EQ(original.at("dd_resolution_option"), "auto ");
+  ASSERT_EQ(original.at("dd_refresh_rate_option"), "manual\t");
+
+  for (auto format : {source_format::apollo, source_format::sunshine}) {
+    const auto result = preview(format, settings, std::nullopt);
+    ASSERT_TRUE(result.ready);
+    ASSERT_TRUE(result.settings);
+    const auto parsed = config::parse_config(*result.settings);
+    for (std::size_t i = 0; i < std::size(fields); ++i) {
+      EXPECT_EQ(parsed.at(std::string {fields[i]}), "disabled");
+      EXPECT_TRUE(has_issue(result, document::settings, issue_code::invalid_value, i + 1, fields[i]));
+    }
+
+    const auto skipped = preview(format, skipped_settings, std::nullopt);
+    ASSERT_TRUE(skipped.ready);
+    EXPECT_EQ(skipped.settings, "");
+    EXPECT_TRUE(skipped.issues.empty());
+  }
+}
+
 TEST(MigrationPreview, SerializesModeRemappingForTheRuntimeSettingsParser) {
   constexpr auto settings = R"conf(dd_mode_remapping = {
     "mixed": [{"requested_fps":"59.94","final_refresh_rate":"119.88","vendor-option":"omitted"}],
