@@ -102,15 +102,19 @@ namespace migration {
     stage_changed,
     publish_failed,
     cleanup_failed,
+    rolled_back,  ///< The live import was withdrawn and its owned entries removed.
+    rollback_changed,  ///< An exact import could not be verified and remains at the destination.
+    withdrawal_failed,  ///< The no-replace withdrawal did not succeed.
+    reconciliation_required,  ///< A withdrawn sibling remains for inspection.
   };
 
   struct stage_result;
 
   /**
-   * @brief Own a staged two-file import until its directory is published or abandoned.
-   * @details The installer owns the trusted parent throughout this object's lifetime. Operations
-   * on one instance require caller serialization. Also serialize trusted staging maintenance and
-   * orphan cleanup with publication. After interruption an uncommitted sibling is inert.
+   * @brief Own a staged two-file import, with optional live installer rollback.
+   * @details The installer owns the trusted parent throughout this object's lifetime. The caller
+   * serializes operations, including staging maintenance, and quiesces other trusted writers
+   * during publication and rollback. Destruction preserves any published import.
    */
   class staged_import {
     struct storage;
@@ -118,6 +122,7 @@ namespace migration {
 
     explicit staged_import(std::unique_ptr<storage> data);
     friend stage_result stage_import(const preview_result &, const std::filesystem::path &);
+    import_status publish(bool retain_for_rollback);
 
   public:
     ~staged_import();
@@ -126,6 +131,22 @@ namespace migration {
 
     /** @brief Publish both flushed files as one new directory, without replacing an existing entry. */
     import_status commit();
+
+    /**
+     * @brief Publish and retain the live rollback authority for this installer transaction.
+     * @details A committed result makes the import visible. Release this object on package success.
+     * If the published entries cannot be verified, a later rollback reports rollback_changed.
+     * Rollback authority is process-local and cannot be recovered from a path or after interruption.
+     */
+    import_status publish_for_installer();
+
+    /**
+     * @brief Withdraw an unchanged import published through this instance and remove its owned files.
+     * @details Consumes the live authority on every attempt. A changed import stays in place where
+     * possible. If it cannot be restored after withdrawal, or cleanup cannot finish safely,
+     * reconciliation_required reports that an inert sibling needs explicit inspection.
+     */
+    import_status rollback() noexcept;
 
     /** @brief Remove owned staging entries only. Retain unexpected entries for inspection. */
     import_status abandon() noexcept;
@@ -154,6 +175,9 @@ namespace migration {
 
     /** @brief Observe the final no-replace rename boundary on the current thread. */
     void set_import_publish_hook(void (*hook)(const std::filesystem::path &));
+
+    /** @brief Observe withdrawal before cleanup or restoration on the current thread. */
+    void set_import_withdraw_hook(void (*hook)(const std::filesystem::path &, const std::filesystem::path &));
   }  // namespace test_support
 #endif
 }  // namespace migration
