@@ -27,6 +27,7 @@
 #include "crypto.h"
 #include "display_policy.h"
 #include "permissions.h"
+#include "platform/windows/clipboard.h"
 
 namespace rtsp_stream {
   struct launch_session_t;
@@ -36,6 +37,14 @@ namespace rtsp_stream {
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
 namespace nvhttp {
+
+  class clipboard_service_t;
+
+  /** @brief Synchronous host clipboard operations invoked by the dedicated worker. */
+  struct clipboard_backend_t {
+    std::function<platf::clipboard::read_result_t()> read;  ///< Read text from the current desktop.
+    std::function<platf::clipboard::status_e(std::string_view, const platf::clipboard::write_commit_gate_t &)> write;  ///< Prepare text and commit only through the supplied gate.
+  };
 
   /**
    * @brief The protocol version.
@@ -137,6 +146,7 @@ namespace nvhttp {
 
   /**
    * @brief Simple-Web-Server HTTPS backend configured for Sunshine certificate handling.
+   * @details Asio closes the TCP socket without waiting for the peer's TLS close notification.
    */
   class SunshineHTTPS: public SimpleWeb::HTTPS {
     friend class SimpleWeb::Server<SunshineHTTPS>;
@@ -152,12 +162,6 @@ namespace nvhttp {
      */
     SunshineHTTPS(boost::asio::io_context &io_context, boost::asio::ssl::context &ctx):
         SimpleWeb::HTTPS(io_context, ctx) {
-    }
-
-    virtual ~SunshineHTTPS() {
-      // Gracefully shutdown the TLS connection
-      SimpleWeb::error_code ec;
-      shutdown(ec);
     }
   };
 
@@ -177,6 +181,13 @@ namespace SimpleWeb {
      * @param private_key_file Path to the matching private key PEM file.
      */
     Server(const std::string &certification_file, const std::string &private_key_file);
+    ~Server() override;
+
+    /** @brief Register the clipboard routes before starting this GameStream TLS listener. */
+    void configure_clipboard(nvhttp::clipboard_backend_t backend);
+
+    /** @brief Close clipboard admission and drain its worker before stopping the listener. */
+    void stop() noexcept;
 
     /**
      * @brief Copy the original authenticated identity associated with a request's TLS connection.
@@ -215,6 +226,9 @@ namespace SimpleWeb {
      * @brief Accept the next connection while retaining callback lifetime guards.
      */
     void accept() override;
+
+  private:
+    std::shared_ptr<nvhttp::clipboard_service_t> clipboard;  ///< Uses only this listener's executor and response lifetimes.
   };
 }  // namespace SimpleWeb
 
@@ -543,8 +557,9 @@ namespace nvhttp {
      * @brief Install the actual protected GameStream routes on a loopback test listener.
      * @param server Production HTTPS specialization.
      * @param host_audio Test-owned host audio preference retained by the route callbacks.
+     * @param clipboard Optional test backend replacing the platform clipboard.
      */
-    void set_gamestream_routes(SimpleWeb::Server<SunshineHTTPS> &server, bool &host_audio);
+    void set_gamestream_routes(SimpleWeb::Server<SunshineHTTPS> &server, bool &host_audio, std::optional<clipboard_backend_t> clipboard = std::nullopt);
     /**
      * @brief Create the production HTTPS server and expose its callback lifetime guard.
      *

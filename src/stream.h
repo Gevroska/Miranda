@@ -122,6 +122,8 @@ namespace stream {
   }  // namespace session
 #ifdef SUNSHINE_TESTS
   namespace test_support {
+    /** @brief Create an inert RUNNING stream whose only activity is its production lifecycle. */
+    std::shared_ptr<session_t> make_clipboard_stream(std::string uuid, std::string cert);
     /** @brief Exercise the production control termination decision using the current published observation only. */
     bool control_would_terminate(bool has_session_awaiting_peer);
     /** @brief Exercise the production last-session legacy restoration decision without another process refresh. */

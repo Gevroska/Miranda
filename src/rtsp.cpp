@@ -2331,6 +2331,17 @@ namespace rtsp_stream {
       return (int) _session_slots->size();
     }
 
+    /** @brief Find an exact pairing's live viewing slot after earlier owner work has settled. */
+    std::weak_ptr<stream::session_t> clipboard_stream(std::string_view uuid, std::string_view cert) {
+      auto lock = _session_slots.lock();
+      for (const auto &slot : *_session_slots) {
+        if (stream::session::state(*slot) == stream::session::state_e::RUNNING && stream::session::client_uuid(*slot) == uuid && stream::session::client_cert(*slot) == cert) {
+          return slot;
+        }
+      }
+      return {};
+    }
+
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
 
     /**
@@ -2764,6 +2775,18 @@ namespace rtsp_stream {
     });
   }
 
+  std::weak_ptr<stream::session_t> clipboard_stream(std::string_view uuid, std::string_view cert) {
+    return server.sync([&]() {
+      return server.stopping ? std::weak_ptr<stream::session_t> {} : server.clipboard_stream(uuid, cert);
+    });
+  }
+
+  bool clipboard_stream_running(const std::weak_ptr<stream::session_t> &stream) {
+    // The owner stops every live slot before removing it. The weak identity cannot follow a replacement slot.
+    const auto slot = stream.lock();
+    return slot && !server.stopping && stream::session::state(*slot) == stream::session::state_e::RUNNING;
+  }
+
   void catalog_operation(std::function<void()> operation, process_lifetime_e lifetime) {
     if (process_worker_context) {
       operation();
@@ -2911,6 +2934,29 @@ namespace rtsp_stream {
 
     std::unique_ptr<platf::deinit_t> start_owner() {
       return std::make_unique<owner_t>();
+    }
+
+    std::unique_ptr<platf::deinit_t> start_clipboard_stream(std::string uuid, std::string cert) {
+      class clipboard_slot_t: public platf::deinit_t {
+        std::shared_ptr<stream::session_t> slot;
+
+      public:
+        explicit clipboard_slot_t(std::shared_ptr<stream::session_t> slot):
+            slot {std::move(slot)} {
+          server.sync([this]() {
+            server.insert(this->slot);
+          });
+        }
+
+        ~clipboard_slot_t() override {
+          server.sync([this]() {
+            stream::session::stop(*slot);
+            server.clear(false);
+          });
+        }
+      };
+
+      return std::make_unique<clipboard_slot_t>(stream::test_support::make_clipboard_stream(std::move(uuid), std::move(cert)));
     }
 
     void stop_owner() {

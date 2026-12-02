@@ -27,6 +27,10 @@ namespace platf {
   class deinit_t;
 }
 
+namespace stream {
+  struct session_t;
+}
+
 #ifdef _WIN32
 namespace platf::source_backend {
   class recovery_context_t;
@@ -306,6 +310,12 @@ namespace rtsp_stream {
    */
   bool authorize_operation(std::string_view uuid, std::string_view cert, permissions::mask_t required, std::function<void()> operation);
 
+  /** @brief Snapshot a RUNNING stream owned by the exact pair at the admission owner. */
+  std::weak_ptr<stream::session_t> clipboard_stream(std::string_view uuid, std::string_view cert);
+
+  /** @brief Check the original stream without waiting for the admission owner or retaining it across the operation. */
+  bool clipboard_stream_running(const std::weak_ptr<stream::session_t> &stream);
+
   /** @brief Process lifetime publication policy for the completion of a serialized job. */
   enum class process_lifetime_e {
     observe,  ///< Refresh the process observation after an operation that may affect it.
@@ -390,6 +400,8 @@ namespace rtsp_stream {
      * @return Handle stopping and joining that owner on destruction.
      */
     std::unique_ptr<platf::deinit_t> start_owner();
+    /** @brief Install an inert RUNNING slot in the real owner to exercise exact stream authorization. */
+    std::unique_ptr<platf::deinit_t> start_clipboard_stream(std::string uuid, std::string cert);
     /**
      * @brief Observe real owner ordering boundaries for deterministic race tests.
      * @param hook Boundary observer, or empty to remove it.
