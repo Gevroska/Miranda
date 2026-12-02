@@ -16,6 +16,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -389,12 +390,15 @@ namespace {
      * @brief Start a production listener whose test route creates real launch metadata.
      * @param authenticate Whether to install the production TLS certificate verifier.
      * @param gamestream Whether to install the actual protected GameStream routes.
+     * @param request_timeout_seconds Deadline for a peer to send a request.
+     * @param clipboard Optional test backend replacing the platform clipboard.
      */
-    void start_server(bool authenticate = true, bool gamestream = false) {
+    void start_server(bool authenticate = true, bool gamestream = false, long request_timeout_seconds = 5, std::optional<nvhttp::clipboard_backend_t> clipboard = std::nullopt) {
       server = nvhttp::test_support::make_https_server(certificate_file.string(), private_key_file.string(), handler_scope, authenticate);
       server->io_service = std::make_shared<boost::asio::io_context>();
       server->config.address = "127.0.0.1";
       server->config.port = 0;
+      server->config.timeout_request = request_timeout_seconds;
       if (server->verify) {
         auto verifier = server->verify;
         server->verify = [this, verifier = std::move(verifier)](SSL *ssl) {
@@ -419,7 +423,7 @@ namespace {
         response->write(identity.uuid);
       });
       if (gamestream) {
-        nvhttp::test_support::set_gamestream_routes(*server, host_audio);
+        nvhttp::test_support::set_gamestream_routes(*server, host_audio, std::move(clipboard));
         auto &applist = server->resource["^/applist$"]["GET"];
         applist = [this, handler = std::move(applist)](auto response, auto request) {
           applist_entered = true;
@@ -507,9 +511,13 @@ namespace {
      * @param client TLS client that sends the requests.
      * @param bytes Complete request bytes, optionally containing a pipeline.
      */
-    void send(client_t &client, std::string bytes) {
-      for (std::size_t offset = 0; (offset = bytes.find("GET ", offset)) != std::string::npos; offset += 4) {
-        ++client.pending_responses;
+    void send(client_t &client, std::string bytes, std::size_t response_count = 0) {
+      if (response_count) {
+        client.pending_responses += response_count;
+      } else {
+        for (std::size_t offset = 0; (offset = bytes.find("GET ", offset)) != std::string::npos; offset += 4) {
+          ++client.pending_responses;
+        }
       }
       client.close_expected = bytes.find("Connection: close") != std::string::npos;
       auto buffer = std::make_shared<std::string>(std::move(bytes));
@@ -528,9 +536,10 @@ namespace {
     /**
      * @brief Read one HTTP response while preserving any buffered pipelined successor.
      * @param client Client receiving the response.
+     * @param status Expected HTTP status code and reason phrase.
      * @return Response body, or an empty value after a failed assertion.
      */
-    std::string read_response(client_t &client) {
+    std::string read_response(client_t &client, std::string_view status = "200 OK", SimpleWeb::CaseInsensitiveMultimap *headers = nullptr) {
       auto completion = std::make_shared<completion_t>();
       boost::asio::async_read_until(client.socket, client.incoming, "\r\n\r\n", [completion](const auto &error, std::size_t) {
         completion->error = error;
@@ -550,13 +559,19 @@ namespace {
       std::istream response {&client.incoming};
       std::string line;
       std::getline(response, line);
-      EXPECT_EQ(line, "HTTP/1.1 200 OK\r") << catalog_failure_markers();
+      EXPECT_EQ(line, std::string {"HTTP/1.1 "}.append(status).append("\r")) << catalog_failure_markers();
       std::size_t content_length = 0;
       bool has_content_length = false;
       while (std::getline(response, line) && line != "\r") {
         if (line.starts_with("Content-Length: ")) {
           content_length = std::stoul(line.substr(16));
           has_content_length = true;
+        }
+        if (headers) {
+          const auto separator = line.find(": ");
+          if (separator != std::string::npos) {
+            headers->emplace(line.substr(0, separator), line.substr(separator + 2, line.size() - separator - 3));
+          }
         }
       }
       EXPECT_TRUE(has_content_length) << catalog_failure_markers();
@@ -584,7 +599,7 @@ namespace {
         --client.pending_responses;
       }
       if ((client.close_expected && client.pending_responses == 0) || body.find("status_code=\"401\"") != std::string::npos) {
-        // Release the production socket's synchronous graceful shutdown before awaiting server progress.
+        // Close the fixture peer before checking that the listener has resumed.
         boost::system::error_code close_error;
         client.socket.lowest_layer().close(close_error);
         auto synchronized = std::make_shared<std::promise<void>>();
@@ -613,7 +628,7 @@ namespace {
     }
 
     boost::asio::io_context client_io;  ///< Client event loop driven with bounded completion events.
-    std::jthread server_thread;  ///< Independent server loop, including production synchronous TLS shutdown.
+    std::jthread server_thread;  ///< Independent production listener loop.
     std::vector<std::jthread> extra_servers;  ///< Additional workers share the same peer-close and join boundary.
     std::function<void()> before_server_join;  ///< Nonblocking event observer for deterministic shutdown coverage.
     std::function<void()> restore_isolated_catalog;  ///< Owns original catalog/process state through server quiescence.
@@ -768,8 +783,500 @@ namespace {
     start_server();
     const auto unknown = crypto::gen_creds("Sunshine HTTPS unknown client", 2048);
     auto client = connect_client(&unknown);
-    EXPECT_NE(read_response(*client).find("status_code=\"401\""), std::string::npos);
+    send(*client, "GET /serverinfo?uniqueid=UNKNOWN HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    const auto body = read_response(*client, "200 OK", &headers);
+    EXPECT_NE(body.find("status_code=\"401\""), std::string::npos);
+    ASSERT_EQ(headers.count("Content-Length"), 1U);
+    EXPECT_EQ(headers.find("Content-Length")->second, std::to_string(body.size()));
     EXPECT_TRUE(launches.empty());
+  }
+
+  TEST_F(HttpsClientIdentityTest, UnknownCertificateReturnsAnHttpErrorForClipboard) {
+    start_server();
+    const auto unknown = crypto::gen_creds("Sunshine HTTPS unknown clipboard client", 2048);
+    const auto client = connect_client(&unknown);
+    send(*client, "GET /actions/clipboard?type=text HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXPECT_TRUE(read_response(*client, "401 Unauthorized").empty());
+    EXPECT_TRUE(launches.empty());
+  }
+
+  TEST_F(HttpsClientIdentityTest, DeferredPairingOverTlsRetainsContentLength) {
+    constexpr auto device_name = "DeferredTlsPairingFixture";
+    start_server(true, true);
+    auto installed = std::make_shared<std::promise<void>>();
+    auto ready = installed->get_future();
+    auto cancelled = std::make_shared<std::promise<bool>>();
+    auto outcome = cancelled->get_future();
+    boost::asio::post(*server->io_service, [listener = server.get(), installed, cancelled, device_name]() {
+      auto &pair = listener->resource["^/pair$"]["GET"];
+      pair = [handler = std::move(pair), cancelled, device_name](auto response, auto request) {
+        const bool pin_stdin = config::sunshine.flags[config::flag::PIN_STDIN];
+        const auto restore = util::fail_guard([&]() {
+          config::sunshine.flags[config::flag::PIN_STDIN] = pin_stdin;
+        });
+        config::sunshine.flags[config::flag::PIN_STDIN] = false;
+        handler(std::move(response), std::move(request));
+        const auto pending = nvhttp::get_pending_pairings();
+        const auto match = std::ranges::find(pending, device_name, &nvhttp::pending_pairing_t::name);
+        cancelled->set_value(match != pending.end() && nvhttp::cancel_pairing(match->id));
+      };
+      installed->set_value();
+    });
+    ASSERT_EQ(ready.wait_for(2s), std::future_status::ready);
+    const auto client = connect_client(&credentials_a);
+    const auto certificate = util::hex_vec(std::string_view {credentials_b.x509}, true);
+    const auto target = std::string {"/pair?phrase=getservercert&uniqueid=deferred-tls-pairing&salt=00112233445566778899aabbccddeeff&devicename="}
+                          .append(device_name)
+                          .append("&clientcert=")
+                          .append(certificate);
+    send(*client, "GET " + target + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    ASSERT_EQ(outcome.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(outcome.get());
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    const auto body = read_response(*client, "200 OK", &headers);
+    EXPECT_TRUE(body.contains("Pairing request cancelled by operator"));
+    ASSERT_EQ(headers.count("Content-Length"), 1U);
+    EXPECT_EQ(headers.find("Content-Length")->second, std::to_string(body.size()));
+  }
+
+  TEST_F(HttpsClientIdentityTest, UnknownCertificateWithoutARequestClosesAtTheDeadline) {
+    start_server(true, false, 1);
+    const auto unknown = crypto::gen_creds("Sunshine HTTPS idle unknown client", 2048);
+    const auto client = connect_client(&unknown);
+    auto completion = std::make_shared<completion_t>();
+    boost::asio::async_read_until(client->socket, client->incoming, "\r\n", [completion](const auto &error, std::size_t) {
+      completion->error = error;
+      completion->done = true;
+    });
+    ASSERT_TRUE(run_until([&]() {
+      return completion->done;
+    }));
+    EXPECT_TRUE(completion->error);
+    EXPECT_EQ(client->incoming.size(), 0U);
+    EXPECT_TRUE(launches.empty());
+  }
+
+  /** @brief Real GameStream HTTPS with inert media slots and an in-memory clipboard. */
+  struct ClipboardHttpsTest: HttpsClientIdentityTest {
+    using clipboard_status = platf::clipboard::status_e;
+    static constexpr auto path = "/actions/clipboard?type=text";
+    static constexpr auto marker = "clipboard \xE2\x98\x83\r\ntext\n";
+
+    struct barrier_t {
+      std::promise<void> entered;
+      std::promise<void> released;
+      std::shared_future<void> release_signal = released.get_future();
+      std::once_flag release_once;
+
+      void pause() {
+        entered.set_value();
+        release_signal.wait();
+      }
+
+      void release() {
+        std::call_once(release_once, [&]() {
+          released.set_value();
+        });
+      }
+    };
+
+    void SetUp() override {
+      HttpsClientIdentityTest::SetUp();
+      owner = rtsp_stream::test_support::start_owner();
+    }
+
+    void TearDown() override {
+      stop_server();
+      nvhttp::test_support::set_client_pre_reconcile_hook({});
+      viewer_a.reset();
+      viewer_b.reset();
+      owner.reset();
+      HttpsClientIdentityTest::TearDown();
+    }
+
+    void start_clipboard() {
+      start_server(true, true, 5, nvhttp::clipboard_backend_t {[this]() -> platf::clipboard::read_result_t {
+                                                                 ++reads;
+                                                                 if (before_read) {
+                                                                   before_read();
+                                                                 }
+                                                                 return {read_status, marker};
+                                                               },
+                                                               [this](std::string_view text, const platf::clipboard::write_commit_gate_t &gate) {
+                                                                 ++write_attempts;
+                                                                 if (before_gate) {
+                                                                   before_gate();
+                                                                 }
+                                                                 auto status = clipboard_status::denied;
+                                                                 gate([&]() {
+                                                                   if (during_commit) {
+                                                                     during_commit();
+                                                                   }
+                                                                   std::lock_guard lock {text_mutex};
+                                                                   last_write = text;
+                                                                   ++writes;
+                                                                   status = clipboard_status::ok;
+                                                                 });
+                                                                 return status;
+                                                               }});
+    }
+
+    void start_viewer_a() {
+      const auto identity = nvhttp::current_client(uuid_a, credentials_a.x509);
+      ASSERT_TRUE(identity);
+      viewer_a = rtsp_stream::test_support::start_clipboard_stream(uuid_a, identity->cert);
+    }
+
+    void start_viewer_b() {
+      const auto identity = nvhttp::current_client(uuid_b, credentials_b.x509);
+      ASSERT_TRUE(identity);
+      viewer_b = rtsp_stream::test_support::start_clipboard_stream(uuid_b, identity->cert);
+    }
+
+    void get(client_t &client, std::string_view target = path) {
+      send(client, std::string {"GET "}.append(target).append(" HTTP/1.1\r\nHost: localhost\r\n\r\n"), 1);
+    }
+
+    void post(client_t &client, std::string_view text, std::string_view content_type = "text/plain; charset=utf-8") {
+      auto request = std::string {"POST "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nContent-Type: ").append(content_type).append("\r\n");
+      request.append("Content-Length: ").append(std::to_string(text.size())).append("\r\n\r\n").append(text);
+      send(client, std::move(request), 1);
+    }
+
+    std::string written_text() {
+      std::lock_guard lock {text_mutex};
+      return last_write;
+    }
+
+    std::unique_ptr<platf::deinit_t> owner;
+    std::unique_ptr<platf::deinit_t> viewer_a;
+    std::unique_ptr<platf::deinit_t> viewer_b;
+    std::atomic_uint reads {};
+    std::atomic_uint write_attempts {};
+    std::atomic_uint writes {};
+    clipboard_status read_status = clipboard_status::ok;
+    std::function<void()> before_read;
+    std::function<void()> before_gate;
+    std::function<void()> during_commit;
+    std::mutex text_mutex;
+    std::string last_write;
+  };
+
+  TEST_F(ClipboardHttpsTest, ExactViewingPairAndIndependentDirectionGrantsOnKeepalive) {
+    start_viewer_a();
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    const auto b = connect_client(&credentials_b);
+
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::clipboard_read));
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::launch | permissions::clipboard_read));
+    start_viewer_a();
+    ASSERT_TRUE(nvhttp::update_client(uuid_b, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
+    get(*b, std::string {path}.append("&uniqueid=").append(uuid_a));
+    EXPECT_TRUE(read_response(*b, "403 Forbidden").empty());
+    post(*b, marker);
+    EXPECT_TRUE(read_response(*b, "403 Forbidden").empty());
+    EXPECT_EQ(reads, 0U);
+    EXPECT_EQ(write_attempts, 0U);
+
+    get(*a, std::string {path}.append("&uniqueid=").append(uuid_b));
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    EXPECT_EQ(read_response(*a, "200 OK", &headers), marker);
+    ASSERT_EQ(headers.count("Content-Type"), 1U);
+    EXPECT_EQ(headers.find("Content-Type")->second, "text/plain; charset=utf-8");
+    ASSERT_EQ(headers.count("Cache-Control"), 1U);
+    EXPECT_EQ(headers.find("Cache-Control")->second, "no-store");
+    post(*a, marker);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(reads, 1U);
+    EXPECT_EQ(write_attempts, 0U);
+
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    post(*a, marker, "Text/Plain; Charset = \"UTF-8\"");
+    EXPECT_TRUE(read_response(*a).empty());
+    EXPECT_EQ(written_text(), marker);
+    post(*a, "", "text/plain");
+    EXPECT_TRUE(read_response(*a).empty());
+    EXPECT_TRUE(written_text().empty());
+    EXPECT_EQ(reads, 1U);
+    EXPECT_EQ(writes, 2U);
+  }
+
+  TEST_F(ClipboardHttpsTest, ViewerWithSameUuidAndDifferentCertificateCannotLendClipboardAccess) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
+    const auto other_identity = nvhttp::current_client(uuid_b, credentials_b.x509);
+    ASSERT_TRUE(other_identity);
+    viewer_a = rtsp_stream::test_support::start_clipboard_stream(uuid_a, other_identity->cert);
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    post(*a, marker);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(reads, 0U);
+    EXPECT_EQ(write_attempts, 0U);
+  }
+
+  TEST_F(ClipboardHttpsTest, ExplicitProtocolErrorsStayOutOfTheClipboard) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
+    start_viewer_a();
+    read_status = clipboard_status::no_text;
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    get(*a, "/actions/clipboard?type=text&type=text");
+    EXPECT_TRUE(read_response(*a, "400 Bad Request").empty());
+    get(*a, "/actions/clipboard?type=image");
+    EXPECT_TRUE(read_response(*a, "400 Bad Request").empty());
+    post(*a, marker, "text/plain; charset=latin-1");
+    EXPECT_TRUE(read_response(*a, "415 Unsupported Media Type").empty());
+    post(*a, marker, "application/octet-stream");
+    EXPECT_TRUE(read_response(*a, "415 Unsupported Media Type").empty());
+    EXPECT_EQ(reads, 0U);
+    EXPECT_EQ(write_attempts, 0U);
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "404 Not Found").empty());
+    EXPECT_EQ(reads, 1U);
+    ASSERT_TRUE(nvhttp::unpair_client(uuid_a));
+    send(*a, std::string {"GET "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"), 1);
+    EXPECT_TRUE(read_response(*a, "401 Unauthorized").empty());
+    EXPECT_EQ(reads, 1U);
+  }
+
+  TEST_F(ClipboardHttpsTest, BoundedFixedLengthBodies) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    start_viewer_a();
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    const auto limit = platf::clipboard::max_utf8_bytes;
+    EXPECT_EQ(server->config.max_request_streambuf_size, 2 * limit);
+    const std::string boundary(limit, 'x');
+    const std::string oversized(limit + 1, 'y');
+    post(*a, boundary, "text/plain");
+    EXPECT_TRUE(read_response(*a).empty());
+    EXPECT_TRUE(written_text() == boundary);
+    post(*a, oversized, "text/plain");
+    EXPECT_TRUE(read_response(*a, "413 Payload Too Large").empty());
+    EXPECT_EQ(write_attempts, 1U);
+    EXPECT_EQ(writes, 1U);
+  }
+
+  TEST_F(ClipboardHttpsTest, OversizedRequestCannotBlockTheListenerWhileItsPeerStaysOpen) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    start_viewer_a();
+    start_clipboard();
+    const auto expected_to_close = connect_client(&credentials_a);
+    const auto sized = server->config.max_request_streambuf_size + 1;
+    send(*expected_to_close, std::string {"POST "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: ").append(std::to_string(sized)).append("\r\n\r\n"), 1);
+    auto rejected = std::make_shared<completion_t>();
+    boost::asio::async_read_until(expected_to_close->socket, expected_to_close->incoming, "\r\n", [rejected](const auto &error, std::size_t) {
+      rejected->error = error;
+      rejected->done = true;
+    });
+    ASSERT_TRUE(run_until([&]() {
+      return rejected->done;
+    }));
+    EXPECT_TRUE(rejected->error);
+    EXPECT_EQ(expected_to_close->incoming.size(), 0U);
+    ASSERT_TRUE(expected_to_close->socket.lowest_layer().is_open());
+
+    const auto other = connect_client(&credentials_a);
+    send(*other, request());
+    EXPECT_EQ(read_response(*other), uuid_a);
+    EXPECT_EQ(write_attempts, 0U);
+  }
+
+  TEST_F(ClipboardHttpsTest, ClipboardRejectsUnsupportedAndAmbiguousRequestFraming) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
+    start_viewer_a();
+    start_clipboard();
+    for (const auto framing : {
+           "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+           "\r\n",
+           "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+           "Content-Length: 3bytes\r\n\r\nabc",
+           "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
+         }) {
+      const auto a = connect_client(&credentials_a);
+      send(*a, std::string {"POST "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\n").append(framing), 1);
+      EXPECT_TRUE(read_response(*a, "400 Bad Request").empty());
+    }
+    const auto get_with_body = connect_client(&credentials_a);
+    send(*get_with_body, std::string {"GET "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"), 1);
+    EXPECT_TRUE(read_response(*get_with_body, "400 Bad Request").empty());
+    EXPECT_EQ(write_attempts, 0U);
+    EXPECT_EQ(reads, 0U);
+
+    const auto other = connect_client(&credentials_a);
+    auto legacy_request = request("close");
+    legacy_request.insert(legacy_request.size() - 2, "Transfer-Encoding: chunked\r\n");
+    legacy_request.append("3\r\nabc\r\n0\r\n\r\n");
+    send(*other, std::move(legacy_request), 1);
+    EXPECT_EQ(read_response(*other), uuid_a);
+    ASSERT_EQ(requests.size(), 1U);
+    EXPECT_EQ(requests.front()->content.string(), "abc");
+  }
+
+  TEST_F(ClipboardHttpsTest, UnsupportedBackendReturnsHttpError) {
+    start_server(true, true, 5, nvhttp::clipboard_backend_t {});
+    const auto a = connect_client(&credentials_a);
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "501 Not Implemented").empty());
+    post(*a, marker);
+    EXPECT_TRUE(read_response(*a, "501 Not Implemented").empty());
+  }
+
+  TEST_F(ClipboardHttpsTest, BlockedReadDoesNotReachTheWireAfterRevokeAndRegrant) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read));
+    ASSERT_TRUE(nvhttp::update_client(uuid_b, std::nullopt, permissions::view | permissions::clipboard_read));
+    start_viewer_a();
+    start_viewer_b();
+    const auto barrier = std::make_shared<barrier_t>();
+    auto entered = barrier->entered.get_future();
+    before_read = [this, barrier]() {
+      if (reads == 1) {
+        barrier->pause();
+      }
+    };
+    auto release = util::fail_guard([&]() {
+      barrier->release();
+    });
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    const auto b = connect_client(&credentials_b);
+    get(*a);
+    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+    get(*b);
+    EXPECT_TRUE(read_response(*b, "503 Service Unavailable").empty());
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view));
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read));
+    barrier->release();
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    get(*a);
+    EXPECT_EQ(read_response(*a), marker);
+    EXPECT_EQ(reads, 2U);
+  }
+
+  TEST_F(ClipboardHttpsTest, ReplacedStreamCannotInheritAnAlreadyPreparingWrite) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    start_viewer_a();
+    const auto barrier = std::make_shared<barrier_t>();
+    auto entered = barrier->entered.get_future();
+    before_gate = [this, barrier]() {
+      if (write_attempts == 1) {
+        barrier->pause();
+      }
+    };
+    auto release = util::fail_guard([&]() {
+      barrier->release();
+    });
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    post(*a, marker);
+    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+    viewer_a.reset();
+    start_viewer_a();
+    barrier->release();
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(writes, 0U);
+    post(*a, marker);
+    EXPECT_TRUE(read_response(*a).empty());
+    EXPECT_EQ(writes, 1U);
+  }
+
+  TEST_F(ClipboardHttpsTest, DurableRevocationWaitsForAnAcceptedDestructiveCommit) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    start_viewer_a();
+    const auto barrier = std::make_shared<barrier_t>();
+    auto entered = barrier->entered.get_future();
+    during_commit = [barrier]() {
+      barrier->pause();
+    };
+    std::future<bool> revoked;
+    auto release = util::fail_guard([&]() {
+      barrier->release();
+    });
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    const auto other_connection = connect_client(&credentials_a);
+    post(*a, marker);
+    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(nvhttp::update_client(uuid_b, std::nullopt, permissions::view));
+    const auto published = std::make_shared<std::promise<void>>();
+    nvhttp::test_support::set_client_pre_reconcile_hook([published]() {
+      published->set_value();
+    });
+    revoked = std::async(std::launch::async, [this]() {
+      return nvhttp::update_client(uuid_a, std::nullopt, permissions::view);
+    });
+    ASSERT_EQ(published->get_future().wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(revoked.wait_for(0ms), std::future_status::timeout);
+    post(*other_connection, marker);
+    EXPECT_TRUE(read_response(*other_connection, "403 Forbidden").empty());
+    EXPECT_EQ(writes, 0U);
+    barrier->release();
+    ASSERT_EQ(revoked.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(revoked.get());
+    EXPECT_TRUE(read_response(*a).empty());
+    EXPECT_EQ(writes, 1U);
+  }
+
+  TEST_F(ClipboardHttpsTest, OwnerShutdownDeniesAnAlreadyPreparingWrite) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    start_viewer_a();
+    const auto barrier = std::make_shared<barrier_t>();
+    auto entered = barrier->entered.get_future();
+    before_gate = [barrier]() {
+      barrier->pause();
+    };
+    auto release = util::fail_guard([&]() {
+      barrier->release();
+    });
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    post(*a, marker);
+    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+    rtsp_stream::test_support::stop_owner();
+    barrier->release();
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(writes, 0U);
+  }
+
+  TEST_F(ClipboardHttpsTest, ListenerShutdownDrainsDestructiveWorkBeforeDestroyingItsResponse) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+    start_viewer_a();
+    const auto barrier = std::make_shared<barrier_t>();
+    auto entered = barrier->entered.get_future();
+    during_commit = [barrier]() {
+      barrier->pause();
+    };
+    std::future<void> stopped;
+    auto release = util::fail_guard([&]() {
+      barrier->release();
+    });
+    start_clipboard();
+    const auto a = connect_client(&credentials_a);
+    post(*a, marker);
+    ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+    std::promise<void> stopping;
+    auto started = stopping.get_future();
+    stopped = std::async(std::launch::async, [this, stopping = std::move(stopping)]() mutable {
+      stopping.set_value();
+      server->stop();
+    });
+    ASSERT_EQ(started.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(stopped.wait_for(50ms), std::future_status::timeout);
+    barrier->release();
+    ASSERT_EQ(stopped.wait_for(2s), std::future_status::ready);
+    stopped.get();
+    EXPECT_EQ(written_text(), marker);
+    EXPECT_EQ(writes, 1U);
   }
 
   TEST_F(HttpsClientIdentityTest, MissingPeerCertificateFailsHandshakeWithoutDispatch) {
@@ -940,6 +1447,27 @@ namespace {
     EXPECT_TRUE(metadata.contains("<uniqueid>" + std::string {*nvhttp::shortcut_host_uuid()} + "</uniqueid>"));
     EXPECT_TRUE(metadata.contains("<hostname>Room &amp; Office</hostname>"));
     EXPECT_TRUE(metadata.contains("<Permission>0</Permission>"));
+  }
+
+  TEST_F(HttpsClientIdentityTest, ServerinfoAdvertisesClipboardGrantsOnlyOnWindows) {
+    constexpr auto configured = permissions::view | permissions::clipboard_read | permissions::clipboard_write;
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, configured));
+    start_server(true, true);
+    const auto client = connect_client(&credentials_a);
+    send(*client, "GET /serverinfo?uniqueid=FORGED HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto metadata = read_response(*client);
+#ifdef _WIN32
+    constexpr auto advertised = configured;
+#else
+    constexpr auto advertised = permissions::view;
+#endif
+    EXPECT_TRUE(metadata.contains("<Permission>" + std::to_string(advertised) + "</Permission>"));
+    const auto clients = nvhttp::get_all_clients();
+    const auto stored = std::ranges::find_if(clients, [&](const auto &device) {
+      return device["uuid"] == uuid_a;
+    });
+    ASSERT_NE(stored, clients.end());
+    EXPECT_EQ((*stored)["permissions"], configured);
   }
 
   TEST_F(HttpsClientIdentityTest, ZeroGrantProductionRoutesDenyActionsAndHideRestrictedMetadata) {

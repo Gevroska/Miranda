@@ -12,7 +12,7 @@ import en from '../../src_assets/common/assets/web/public/assets/locale/en.json'
 /**
  * @brief Mount troubleshooting with mocked API responses and an optional Vue I18n instance.
  *
- * @param {string} platform Host platform.
+ * @param {string|Promise<string>} platform Host platform, optionally delayed.
  * @param {string} gamepadDriver Selected gamepad driver.
  * @param {object} licenseStatus License status overrides.
  * @param {Array} permissions Platform permissions.
@@ -23,7 +23,7 @@ import en from '../../src_assets/common/assets/web/public/assets/locale/en.json'
 async function mountTroubleshooting(platform, gamepadDriver, licenseStatus = {}, permissions = [], i18n = null, clients = []) {
   vi.stubGlobal('fetch', vi.fn(async (url) => {
     if (url === '/api/config') {
-      return { json: async () => ({ platform, gamepad_driver: gamepadDriver }) }
+      return { json: async () => ({ platform: await platform, gamepad_driver: gamepadDriver }) }
     }
     if (url === '/api/virtual-input/status') {
       return {
@@ -358,6 +358,75 @@ describe('paired device rights', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['clipboard_write', 0x00010000],
+    ['clipboard_read', 0x00020000],
+  ])('saves the Windows %s grant independently', async (direction, bit) => {
+    const clients = [{ uuid: 'paired-device', name: 'Paired device', enabled: true, permissions: 0 }]
+    const wrapper = await mountTroubleshooting('windows', 'none', {}, [], null, clients)
+    const rights = wrapper.findAll('[data-device-right]')
+    expect(rights).toHaveLength(10)
+    expect(rights.every(input => !input.element.checked)).toBe(true)
+    expect(wrapper.text()).toContain(`troubleshooting.device_right_${direction}`)
+    const originalFetch = fetch
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+      if (url === './api/clients/update') {
+        const body = JSON.parse(options.body)
+        expect(body).toEqual({ uuid: 'paired-device', permissions: bit })
+        clients[0].permissions = body.permissions
+        return { ok: true, json: async () => ({ status: true }) }
+      }
+      return originalFetch(url, options)
+    }))
+    await wrapper.get(`[data-device-right="${bit}"]`).setValue(true)
+    await wrapper.get('fieldset button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-device-right]').filter(input => input.element.checked)
+      .map(input => Number(input.attributes('data-device-right')))).toEqual([bit])
+    expect(wrapper.vm.clientUpdateError).toBe('')
+    wrapper.unmount()
+  })
+
+  it('reads back clipboard grants before Windows platform detection', async () => {
+    const platform = Promise.withResolvers()
+    const clients = [{ uuid: 'paired-device', name: 'Paired device', enabled: true, permissions: 0x07031f00 }]
+    const wrapper = await mountTroubleshooting(platform.promise, 'none', {}, [], null, clients)
+    expect(wrapper.findAll('[data-device-right]')).toHaveLength(8)
+    expect(wrapper.vm.clients[0].permissions).toBe(clients[0].permissions)
+    expect(wrapper.vm.clientUpdateError).toBe('')
+    platform.resolve('windows')
+    await flushPromises()
+    const rights = wrapper.findAll('[data-device-right]')
+    expect(rights).toHaveLength(10)
+    expect(rights.every(input => input.element.checked)).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['linux', 'macos', 'freebsd'])('preserves dormant clipboard grants during an unrelated permission edit on %s', async platform => {
+    const clients = [{ uuid: 'paired-device', name: 'Paired device', enabled: true, permissions: 0x07031f00 }]
+    const wrapper = await mountTroubleshooting(platform, 'none', {}, [], null, clients)
+    expect(wrapper.findAll('[data-device-right]')).toHaveLength(8)
+    expect(wrapper.text()).not.toContain('device_right_clipboard')
+    const originalFetch = fetch
+    vi.stubGlobal('fetch', vi.fn(async (url, options) => {
+      if (url === './api/clients/update') {
+        const body = JSON.parse(options.body)
+        expect(body).toEqual({ uuid: 'paired-device', permissions: 0x07030f00 })
+        clients[0].permissions = body.permissions
+        return { ok: true, json: async () => ({ status: true }) }
+      }
+      return originalFetch(url, options)
+    }))
+    const keyboard = wrapper.get('[data-device-right="4096"]')
+    await keyboard.setValue(false)
+    await wrapper.get('fieldset button').trigger('click')
+    await flushPromises()
+    expect(keyboard.element.checked).toBe(false)
+    expect(wrapper.vm.clients[0].permissions).toBe(0x07030f00)
+    expect(wrapper.vm.clientUpdateError).toBe('')
+    wrapper.unmount()
+  })
+
   it('reports rejected updates and restores the authoritative saved rights', async () => {
     const wrapper = await mountTroubleshooting('linux', 'none', {}, [], null, [
       { uuid: 'paired-device', name: 'Paired device', enabled: true, permissions: 0 },
@@ -395,6 +464,38 @@ describe('paired device rights', () => {
     expect(wrapper.get('#toggle-paired-device').element.checked).toBe(false)
     expect(wrapper.vm.clientUpdateError).toBe('')
     expect(wrapper.vm.clientUpdatePending).toBe(null)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['missing permissions', {}, false],
+    ['null permissions', { permissions: null }, false],
+    ['explicit zero permissions', { permissions: 0 }, true],
+  ])('reconciles a lost revocation response with %s in the readback', async (_description, readback, revoked) => {
+    const clipboardRead = 0x00020000
+    const device = { uuid: 'paired-device', name: 'Paired device', enabled: true }
+    const wrapper = await mountTroubleshooting('windows', 'none', {}, [], null, [{ ...device, permissions: clipboardRead }])
+    const originalFetch = fetch
+    const mockFetch = vi.fn(async (url, options) => {
+      if (url === './api/clients/update') throw new TypeError('The response was lost')
+      if (url === './api/clients/list') {
+        return { ok: true, json: async () => ({ status: true, named_certs: [{ ...device, ...readback }] }) }
+      }
+      return originalFetch(url, options)
+    })
+    vi.stubGlobal('fetch', mockFetch)
+    const right = wrapper.get(`[data-device-right="${clipboardRead}"]`)
+    expect(right.element.checked).toBe(true)
+    await right.setValue(false)
+    const save = wrapper.get('fieldset button')
+    await save.trigger('click')
+    await flushPromises()
+
+    const update = mockFetch.mock.calls.find(([url]) => url === './api/clients/update')
+    expect(JSON.parse(update[1].body)).toEqual({ uuid: device.uuid, permissions: 0 })
+    expect(wrapper.vm.clients[0].permissions).toBe(revoked ? 0 : clipboardRead)
+    expect(wrapper.vm.clientUpdateError).toBe(revoked ? '' : 'troubleshooting.device_update_unknown')
+    expect(save.element.disabled).toBe(revoked)
     wrapper.unmount()
   })
 

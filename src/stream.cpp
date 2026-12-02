@@ -2545,4 +2545,18 @@ namespace stream {
       return session;
     }
   }  // namespace session
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    std::shared_ptr<session_t> make_clipboard_stream(std::string uuid, std::string cert) {
+      auto stream = std::make_shared<session_t>();
+      stream->mail = std::make_shared<safe::mail_raw_t>();
+      stream->shutdown_event = stream->mail->event<bool>(mail::shutdown);
+      stream->client_uuid = std::move(uuid);
+      stream->client_cert = std::move(cert);
+      stream->state.store(session::state_e::RUNNING, std::memory_order_relaxed);
+      return stream;
+    }
+  }  // namespace test_support
+#endif
 }  // namespace stream

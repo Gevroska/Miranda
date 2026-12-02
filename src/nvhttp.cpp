@@ -8,7 +8,9 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -16,6 +18,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -55,6 +58,25 @@
 
 using namespace std::literals;
 
+namespace {
+  constexpr auto clipboard_path = "/actions/clipboard"sv;
+
+  /** @brief Recognize an exact clipboard target from a rejected connection's request line. */
+  bool is_clipboard_request_line(std::string_view line) {
+    const auto target_start = line.find(' ');
+    if (target_start == std::string_view::npos) {
+      return false;
+    }
+    const auto uri = line.substr(target_start + 1);
+    const auto target_end = uri.find(' ');
+    if (target_end == std::string_view::npos) {
+      return false;
+    }
+    const auto target = uri.substr(0, target_end);
+    return target.substr(0, target.find('?')) == clipboard_path;
+  }
+}  // namespace
+
 namespace SimpleWeb {
   Server<nvhttp::SunshineHTTPS>::Server(const std::string &certification_file, const std::string &private_key_file):
       ServerBase<nvhttp::SunshineHTTPS>::ServerBase(443) {
@@ -89,7 +111,7 @@ namespace SimpleWeb {
       if (verify) {
         session->connection->socket->verified_client = verify(session->connection->socket->native_handle());
         if (!session->connection->socket->verified_client) {
-          this->write(session, on_verify_failed);
+          reject_unverified_request(session);
           return;
         }
       }
@@ -97,6 +119,28 @@ namespace SimpleWeb {
     } else if (this->on_error) {
       this->on_error(session->request, ec);
     }
+  }
+
+  void Server<nvhttp::SunshineHTTPS>::reject_unverified_request(const std::shared_ptr<Session> &session) {
+    constexpr std::size_t max_request_line = 8192;
+    auto prefix = std::make_shared<asio::streambuf>(max_request_line);
+    session->connection->set_timeout(config.timeout_request);
+    asio::async_read_until(*session->connection->socket, *prefix, "\r\n", [this, session, prefix](const error_code &error, std::size_t) {
+      if (auto lock = session->connection->handler_runner->continue_lock(); lock) {
+        session->connection->cancel_timeout();
+        if (error) {
+          session->connection->close();
+          return;
+        }
+        std::istream input {prefix.get()};
+        std::string line;
+        std::getline(input, line);
+        if (is_clipboard_request_line(line)) {
+          session->request->path = clipboard_path;
+        }
+        this->write(session, on_verify_failed);
+      }
+    });
   }
 
   void Server<nvhttp::SunshineHTTPS>::accept() {
@@ -266,6 +310,16 @@ namespace nvhttp {
 
   std::mutex client_mutation_mutex;  ///< Serializes persistence, publication and completed revocation barriers.
   std::uint64_t authorization_revision = 0;  ///< Next revision, guarded by client_auth_mutex().
+  std::condition_variable clipboard_write_drained;  ///< Wakes administrative operations after destructive publication.
+  std::optional<std::string> clipboard_writer;  ///< Owns the UUID of the sole destructive commit under client_auth_mutex().
+
+  /** @brief Drain destructive work for a pairing after publishing its new authorization. */
+  void drain_clipboard_write(std::string_view uuid) {
+    std::unique_lock lock {client_auth_mutex()};
+    clipboard_write_drained.wait(lock, [&]() {
+      return !clipboard_writer || *clipboard_writer != uuid;
+    });
+  }
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
@@ -540,6 +594,12 @@ namespace nvhttp {
    * @param request Request rejected by client authorization.
    */
   void unauthorized(resp_https_t response, req_https_t request) {
+    if (request->path == clipboard_path) {
+      const SimpleWeb::CaseInsensitiveMultimap headers {{"Cache-Control", "no-store"}, {"Content-Length", "0"}};
+      response->write(SimpleWeb::StatusCode::client_error_unauthorized, headers);
+      response->close_connection_after_response = true;
+      return;
+    }
     pt::ptree tree;
     tree.put("root.<xmlattr>.status_code", 401);
     tree.put("root.<xmlattr>.query", request->path);
@@ -566,6 +626,334 @@ namespace nvhttp {
       handler(std::move(response), std::move(request), *identity);
     };
   }
+
+  namespace {
+    namespace clipboard = platf::clipboard;
+    using http_status = SimpleWeb::StatusCode;
+
+    constexpr std::size_t gamestream_max_request_bytes = 2 * clipboard::max_utf8_bytes;
+
+    /** @brief Check a deferred request's exact pairing, grants and original stream together. */
+    bool authorize_clipboard(
+      const verified_client_t &request,
+      permissions::mask_t required,
+      const std::weak_ptr<stream::session_t> &slot,
+      const std::function<bool()> &operation
+    ) {
+      auto certificate = crypto::x509(request.cert);
+      if (!certificate) {
+        return false;
+      }
+      std::lock_guard lock {client_auth_mutex()};
+      const auto current = resolve_client_identity(certificate.get(), request.uuid);
+      return current && current->revision == request.revision &&
+             permissions::allows(current->permissions, permissions::view) &&
+             permissions::allows(current->permissions, required) &&
+             rtsp_stream::clipboard_stream_running(slot) && operation();
+    }
+
+    /** @brief Trim HTTP optional whitespace around media-type tokens. */
+    std::string_view trim_header(std::string_view value) {
+      const auto first = value.find_first_not_of(" \t");
+      if (first == std::string_view::npos) {
+        return {};
+      }
+      return value.substr(first, value.find_last_not_of(" \t") - first + 1);
+    }
+
+    /** @brief Accept plain text with the optional UTF-8 charset supplied by Artemis. */
+    bool is_clipboard_text_type(const args_t &headers) {
+      const auto [first, last] = headers.equal_range("Content-Type");
+      if (first == last || std::next(first) != last) {
+        return false;
+      }
+      const std::string_view value = first->second;
+      const auto semicolon = value.find(';');
+      if (!SimpleWeb::case_insensitive_equal(std::string {trim_header(value.substr(0, semicolon))}, "text/plain")) {
+        return false;
+      }
+      if (semicolon == std::string_view::npos) {
+        return true;
+      }
+      const auto parameter = trim_header(value.substr(semicolon + 1));
+      const auto equals = parameter.find('=');
+      if (equals == std::string_view::npos || !SimpleWeb::case_insensitive_equal(std::string {trim_header(parameter.substr(0, equals))}, "charset")) {
+        return false;
+      }
+      auto charset = trim_header(parameter.substr(equals + 1));
+      if (charset.size() >= 2 && charset.front() == '"' && charset.back() == '"') {
+        charset = charset.substr(1, charset.size() - 2);
+      }
+      return SimpleWeb::case_insensitive_equal(std::string {charset}, "utf-8");
+    }
+
+    /** @brief Require an unambiguous fixed-length body for a clipboard write. */
+    bool valid_clipboard_framing(const args_t &headers, std::size_t size, bool write) {
+      if (headers.contains("Transfer-Encoding") || (!write && size != 0)) {
+        return false;
+      }
+      const auto [length, length_end] = headers.equal_range("Content-Length");
+      if (length == length_end) {
+        return !write && size == 0;
+      }
+      if (std::next(length) != length_end) {
+        return false;
+      }
+      const auto value = trim_header(length->second);
+      if (value.empty()) {
+        return false;
+      }
+      std::size_t declared = 0;
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), declared);
+      return error == std::errc {} && end == value.data() + value.size() && declared == size;
+    }
+
+    /** @brief Translate the backend's exact outcome to an HTTP status understood by clipboard clients. */
+    http_status clipboard_http_status(clipboard::status_e status) {
+      switch (status) {
+        case clipboard::status_e::ok:
+          return http_status::success_ok;
+        case clipboard::status_e::invalid_text:
+          return http_status::client_error_bad_request;
+        case clipboard::status_e::too_large:
+          return http_status::client_error_payload_too_large;
+        case clipboard::status_e::no_text:
+          return http_status::client_error_not_found;
+        case clipboard::status_e::busy:
+        case clipboard::status_e::unavailable:
+          return http_status::server_error_service_unavailable;
+        case clipboard::status_e::denied:
+          return http_status::client_error_forbidden;
+        case clipboard::status_e::malformed_text:
+        case clipboard::status_e::os_error:
+          return http_status::server_error_internal_server_error;
+      }
+      return http_status::server_error_internal_server_error;
+    }
+
+    /** @brief Emit clipboard HTTP responses without protocol XML or clipboard data on failure. */
+    void write_clipboard_response(const resp_https_t &response, http_status status, const std::string *text = nullptr) {
+      if (text) {
+        response->write(status, *text, {{"Cache-Control", "no-store"}, {"Content-Type", "text/plain; charset=utf-8"}});
+      } else {
+        response->write(status, {{"Cache-Control", "no-store"}, {"Content-Length", "0"}});
+      }
+    }
+  }  // namespace
+
+  /** @brief Own at most one clipboard job and its pending TLS response for this listener. */
+  class clipboard_service_t: public std::enable_shared_from_this<clipboard_service_t> {
+    struct job_t {
+      verified_client_t identity;  ///< Exact request-time pairing and grant revision.
+      std::weak_ptr<stream::session_t> slot;  ///< Exact active viewer; retains no media while waiting.
+      std::optional<std::string> write_text;  ///< A POST body, which may be empty. GET has no body.
+      boost::asio::io_context::executor_type executor;  ///< Listener-owned execution context.
+      std::shared_ptr<SimpleWeb::ScopeRunner> scope;  ///< Prevents completion after listener destruction.
+
+      permissions::mask_t direction() const {
+        return write_text ? permissions::clipboard_write : permissions::clipboard_read;
+      }
+    };
+
+    clipboard_backend_t backend;  ///< Immutable until after the worker drains.
+    std::mutex mutex;  ///< Protects admission, the single job and response lifetime.
+    std::condition_variable ready;  ///< Waits for a submitted job or shutdown.
+    std::once_flag shutdown;  ///< Serializes repeat shutdown callers.
+    bool stopping = false;  ///< New jobs and destructive commits are refused once set.
+    std::optional<job_t> pending;  ///< Job consumed by the clipboard worker only.
+    resp_https_t response;  ///< Owned here until delivered by the listener or discarded on shutdown.
+    std::jthread worker;  ///< Runs the synchronous native clipboard backend.
+
+    /** @brief Give the write gate a receipt ordered against authority publication and shutdown. */
+    void commit(const job_t &job, const std::function<void()> &publish) {
+      if (!authorize_clipboard(job.identity, job.direction(), job.slot, [&]() {
+            std::lock_guard lock {mutex};
+            if (stopping || clipboard_writer) {
+              return false;
+            }
+            clipboard_writer = job.identity.uuid;
+            return true;
+          })) {
+        return;
+      }
+      auto release = util::fail_guard([]() {
+        {
+          std::lock_guard lock {client_auth_mutex()};
+          clipboard_writer.reset();
+        }
+        clipboard_write_drained.notify_all();
+      });
+      publish();
+    }
+
+    /** @brief Perform a bounded native job after rechecking the request-time snapshot. */
+    clipboard::read_result_t perform(const job_t &job) {
+      if (!authorize_clipboard(job.identity, job.direction(), job.slot, [&]() {
+            std::lock_guard lock {mutex};
+            return !stopping;
+          })) {
+        return {clipboard::status_e::denied, {}};
+      }
+      if (job.write_text) {
+        return {backend.write(*job.write_text, [&](const auto &publish) {
+                  commit(job, publish);
+                }),
+                {}};
+      }
+      return backend.read();
+    }
+
+    /** @brief Return native results through the listener after revalidating a successful read. */
+    void complete(const job_t &job, clipboard::read_result_t result) {
+      resp_https_t reply;
+      {
+        std::lock_guard lock {mutex};
+        if (stopping) {
+          return;
+        }
+        reply = std::move(response);
+      }
+      auto status = clipboard_http_status(result.status);
+      if (status == http_status::success_ok && !job.write_text) {
+        if (result.text.size() > clipboard::max_utf8_bytes) {
+          status = http_status::client_error_payload_too_large;
+        } else if (authorize_clipboard(job.identity, job.direction(), job.slot, [&]() {
+                     std::lock_guard lock {mutex};
+                     if (stopping) {
+                       return false;
+                     }
+                     write_clipboard_response(reply, http_status::success_ok, &result.text);
+                     return true;
+                   })) {
+          return;
+        } else {
+          status = http_status::client_error_forbidden;
+        }
+      }
+      write_clipboard_response(reply, status);
+    }
+
+    /** @brief Do not retain a response or any connection in a worker or posted completion. */
+    void run() {
+      platf::set_thread_name("nvhttp::clipboard");
+      for (;;) {
+        std::unique_lock lock {mutex};
+        ready.wait(lock, [this]() {
+          return stopping || pending;
+        });
+        if (stopping) {
+          return;
+        }
+        auto job = std::move(*pending);
+        pending.reset();
+        lock.unlock();
+
+        clipboard::read_result_t result {clipboard::status_e::os_error, {}};
+        try {
+          result = perform(job);
+        } catch (const std::exception &) {
+          BOOST_LOG(error) << "Clipboard operation failed";
+        }
+        const auto executor = job.executor;
+        boost::asio::post(executor, [weak = weak_from_this(), job = std::move(job), result = std::move(result)]() mutable {
+          if (auto lock = job.scope->continue_lock(); lock) {
+            if (auto service = weak.lock()) {
+              service->complete(job, std::move(result));
+            }
+          }
+        });
+      }
+    }
+
+  public:
+    explicit clipboard_service_t(clipboard_backend_t backend):
+        backend {std::move(backend)} {
+      if (this->backend.read && this->backend.write) {
+        worker = std::jthread([this]() {
+          run();
+        });
+      }
+    }
+
+    /** @brief Classify and submit an authenticated request before releasing the listener callback. */
+    void submit(
+      resp_https_t reply,
+      const req_https_t &request,
+      const verified_client_t &identity,
+      bool write,
+      boost::asio::io_context::executor_type executor,
+      const std::shared_ptr<SimpleWeb::ScopeRunner> &scope
+    ) {
+      const auto size = request->content.size();
+      if (!valid_clipboard_framing(request->header, size, write)) {
+        reply->close_connection_after_response = true;
+        write_clipboard_response(reply, http_status::client_error_bad_request);
+        return;
+      }
+      const auto args = request->parse_query_string();
+      const auto [type, end] = args.equal_range("type");
+      if (type == end || std::next(type) != end || type->second != "text") {
+        write_clipboard_response(reply, http_status::client_error_bad_request);
+        return;
+      }
+      if (!backend.read || !backend.write) {
+        write_clipboard_response(reply, http_status::server_error_not_implemented);
+        return;
+      }
+      if (write && !is_clipboard_text_type(request->header)) {
+        write_clipboard_response(reply, http_status::client_error_unsupported_media_type);
+        return;
+      }
+      if (size > clipboard::max_utf8_bytes) {
+        write_clipboard_response(reply, http_status::client_error_payload_too_large);
+        return;
+      }
+      const auto direction = write ? permissions::clipboard_write : permissions::clipboard_read;
+      if (!permissions::allows(identity.permissions, permissions::view) || !permissions::allows(identity.permissions, direction)) {
+        write_clipboard_response(reply, http_status::client_error_forbidden);
+        return;
+      }
+      auto slot = rtsp_stream::clipboard_stream(identity.uuid, identity.cert);
+      if (slot.expired()) {
+        write_clipboard_response(reply, http_status::client_error_forbidden);
+        return;
+      }
+
+      {
+        std::lock_guard lock {mutex};
+        if (stopping || response) {
+          write_clipboard_response(reply, http_status::server_error_service_unavailable);
+          return;
+        }
+        pending.emplace(job_t {identity, std::move(slot), write ? std::optional {request->content.string()} : std::nullopt, executor, scope});
+        response = std::move(reply);
+      }
+      ready.notify_one();
+    }
+
+    /** @brief Prevent further OS entry, drain accepted work and release the pending reply while the executor is alive. */
+    void stop() noexcept {
+      std::call_once(shutdown, [this]() {
+        {
+          std::lock_guard lock {mutex};
+          stopping = true;
+          pending.reset();
+        }
+        ready.notify_one();
+        if (worker.joinable()) {
+          worker.join();
+        }
+        resp_https_t abandoned;
+        {
+          std::lock_guard lock {mutex};
+          abandoned = std::move(response);
+        }
+        if (abandoned) {
+          abandoned->close_connection_after_response = true;
+        }
+      });
+    }
+  };
 
   /**
    * @brief Require a current effective action right at the RTSP serialization point.
@@ -881,6 +1269,7 @@ namespace nvhttp {
       rebuild_client_cert_chain();
     }
     for (const auto &old : replaced) {
+      drain_clipboard_write(old.uuid);
       rtsp_stream::reconcile_client(old.uuid, old.cert, true);
     }
     return uuid;
@@ -972,8 +1361,8 @@ namespace nvhttp {
       response.left()->close_connection_after_response = true;
       response.left()->write(data.str());
     } else if (response.has_right() && response.right()) {
-      response.right()->close_connection_after_response = true;
       response.right()->write(data.str());
+      response.right()->close_connection_after_response = true;
     } else {
       return false;
     }
@@ -1987,6 +2376,9 @@ namespace nvhttp {
         grant = identity->permissions;
       }
     }
+#ifndef _WIN32
+    grant &= ~(permissions::clipboard_read | permissions::clipboard_write);
+#endif
     tree.put("root.Permission", grant);
     std::pair<int, std::string> current_application {0, ""};
     if (permissions::allows(grant, permissions::view)) {
@@ -2503,8 +2895,17 @@ namespace nvhttp {
    * @brief Install protected routes once for the production listener and native loopback regressions.
    * @param https_server Configured HTTPS listener.
    * @param host_audio Retained launch/resume host audio preference.
+   * @param clipboard Optional test backend replacing the platform clipboard.
    */
-  void configure_gamestream_routes(https_server_t &https_server, bool &host_audio) {
+  void configure_gamestream_routes(https_server_t &https_server, bool &host_audio, std::optional<clipboard_backend_t> clipboard = std::nullopt) {
+    if (!clipboard) {
+#ifdef _WIN32
+      clipboard = clipboard_backend_t {platf::clipboard::read_text, platf::clipboard::write_text};
+#else
+      clipboard.emplace();
+#endif
+    }
+    https_server.configure_clipboard(std::move(*clipboard));
     https_server.default_resource["GET"] = authenticated([](auto response, auto request, const auto &) {
       not_found<SunshineHTTPS>(response, request);
     });
@@ -2630,6 +3031,7 @@ namespace nvhttp {
       cert_chain.clear();
     }
     for (const auto &device : removed) {
+      drain_clipboard_write(device.uuid);
       rtsp_stream::reconcile_client(device.uuid, device.cert, true);
     }
     return true;
@@ -2655,6 +3057,7 @@ namespace nvhttp {
       client_root = std::move(candidate);
       rebuild_client_cert_chain();
     }
+    drain_clipboard_write(uuid);
     rtsp_stream::reconcile_client(uuid, cert, true);
     return true;
   }
@@ -2721,6 +3124,7 @@ namespace nvhttp {
         // A test observer must not bypass the actual revocation barrier.
       }
 #endif
+      drain_clipboard_write(uuid);
       rtsp_stream::reconcile_client(uuid, cert, destroy);
     }
     return true;
@@ -2760,8 +3164,8 @@ namespace nvhttp {
       });
     }
 
-    void set_gamestream_routes(SimpleWeb::Server<SunshineHTTPS> &server, bool &host_audio) {
-      configure_gamestream_routes(server, host_audio);
+    void set_gamestream_routes(SimpleWeb::Server<SunshineHTTPS> &server, bool &host_audio, std::optional<clipboard_backend_t> clipboard) {
+      configure_gamestream_routes(server, host_audio, std::move(clipboard));
     }
 
     std::unique_ptr<SimpleWeb::Server<SunshineHTTPS>> make_https_server(
@@ -2890,3 +3294,32 @@ namespace nvhttp {
   }  // namespace test_support
 #endif
 }  // namespace nvhttp
+
+namespace SimpleWeb {
+  Server<nvhttp::SunshineHTTPS>::~Server() {
+    stop();
+    handler_runner->stop();
+  }
+
+  void Server<nvhttp::SunshineHTTPS>::stop() noexcept {
+    if (clipboard) {
+      clipboard->stop();
+    }
+    ServerBase<nvhttp::SunshineHTTPS>::stop();
+  }
+
+  void Server<nvhttp::SunshineHTTPS>::configure_clipboard(nvhttp::clipboard_backend_t backend) {
+    config.max_request_streambuf_size = nvhttp::gamestream_max_request_bytes;
+    if (!on_error) {
+      // The pinned chunked-body reader can call this callback on an interrupted read.
+      on_error = [](const auto &, const auto &) {
+      };
+    }
+    clipboard = std::make_shared<nvhttp::clipboard_service_t>(std::move(backend));
+    for (const std::string method : {"GET", "POST"}) {
+      resource["^/actions/clipboard$"][method] = nvhttp::authenticated([this, write = method == "POST"](auto response, auto request, const auto &identity) {
+        clipboard->submit(std::move(response), request, identity, write, io_service->get_executor(), handler_runner);
+      });
+    }
+  }
+}  // namespace SimpleWeb
