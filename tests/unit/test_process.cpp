@@ -35,8 +35,8 @@
 #ifdef _WIN32
   #include <Windows.h>
 #else
+  #include <cerrno>
   #include <fcntl.h>
-  #include <poll.h>
   #include <sys/stat.h>
   #include <unistd.h>
 #endif
@@ -2614,14 +2614,26 @@ TEST_F(HostLaunchProcessTest, RollbackStopsOriginalGroupAndThePrimaryThatMovedOu
   if (python.empty()) {
     GTEST_SKIP() << "python3 is required for the POSIX process group fixture";
   }
+  // An inherited process group can have no visible ID in a PID namespace.
+  // Keep a separate group alive in the same session for the primary to join.
+  boost::process::v1::group alternate_group;
+  std::error_code group_error;
+  boost::process::v1::child group_keeper("/bin/sleep 30", alternate_group, group_error);
+  alternate_group.detach();
+  ASSERT_FALSE(group_error) << group_error.message();
+  const auto alternate_pgid = group_keeper.id();
+  ASSERT_GT(alternate_pgid, 1);
+  ASSERT_EQ(getpgid(alternate_pgid), alternate_pgid);
+
   const auto catalog = configure_child();
   auto app = catalog["apps"][0];
   const auto uuid = app["uuid"].get<std::string>();
-  app["cmd"] = "\"" + python.string() + "\" host-pending-group.py";
+  app["cmd"] = "\"" + python.string() + "\" host-pending-group.py " + std::to_string(alternate_pgid);
   ASSERT_EQ(proc::save_catalog_app(file.string(), catalog["revision"], app.dump()).status, 200);
 
   const auto gate_path = test_dir / "group-release";
   const auto ready_path = test_dir / "group-ready";
+  const auto timeout_path = test_dir / "group-timeout";
   const auto channel_path = test_dir / "group-survivor";
   ASSERT_EQ(mkfifo(channel_path.c_str(), 0600), 0);
   const int channel = open(channel_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -2632,34 +2644,52 @@ TEST_F(HostLaunchProcessTest, RollbackStopsOriginalGroupAndThePrimaryThatMovedOu
   std::ofstream {test_dir / "host-pending-group.py"} << R"py(
 import os
 from pathlib import Path
+import sys
 import time
 
 release = Path("group-release")
 deadline = time.monotonic() + 15
 
 def await_release():
-    while not release.exists() and time.monotonic() < deadline:
+    while not release.exists():
+        if time.monotonic() >= deadline:
+            Path("group-timeout").touch()
+            return
         time.sleep(0.01)
 
 original = os.getpgrp()
-assert original == os.getpid()
+assert original == os.getpid(), f"expected initial group {os.getpid()}, got {original}"
 survivor = os.fork()
 if survivor == 0:
     with open("group-survivor", "wb", buffering=0) as channel:
-        channel.write(b"ready")
+        channel.write(b"R")
         await_release()
     os._exit(0)
 
 # The direct child stays in Miranda's session but leaves its original process
 # group. Its child stays in the original group and keeps the FIFO open.
-os.setpgid(0, os.getpgid(os.getppid()))
-assert os.getpgrp() != original
+alternate = int(sys.argv[1])
+os.setpgid(0, alternate)
+assert os.getpgrp() == alternate, f"expected alternate group {alternate}, got {os.getpgrp()}"
 Path("group-ready").touch()
 await_release()
 )py";
+  bool survivor_ready = false;
+  const auto read_survivor = [&]() {
+    char marker {};
+    ssize_t received;
+    do {
+      received = read(channel, &marker, sizeof(marker));
+    } while (received == -1 && errno == EINTR);
+    if (received == 1) {
+      EXPECT_EQ(marker, 'R');
+      survivor_ready = true;
+    }
+    return received;
+  };
   const auto survivor_closed = [&]() {
-    pollfd descriptor {channel, POLLIN, 0};
-    return poll(&descriptor, 1, 0) == 1 && (descriptor.revents & POLLHUP);
+    // EOF can also occur before the writer opens the FIFO.
+    return read_survivor() == 0 && survivor_ready;
   };
   std::optional<boost::process::v1::child> primary;
   proc::test_support::set_host_child_spawn_hook([&](auto kind, auto pid) {
@@ -2685,24 +2715,31 @@ await_release()
   auto release_scripts = util::fail_guard([&]() {
     std::ofstream {gate_path} << "release";
     std::error_code error;
-    if (fs::exists(ready_path, error)) {
+    if (survivor_ready || fs::exists(ready_path, error)) {
       EXPECT_TRUE(until(survivor_closed));
     }
   });
   auto unblock_publication = util::fail_guard([&]() {
     release_publication.set_value();
   });
-  ASSERT_EQ(spawned.get_future().wait_for(2s), std::future_status::ready);
-  ASSERT_TRUE(until([&]() {
-    pollfd descriptor {channel, POLLIN, 0};
-    return fs::exists(ready_path) && poll(&descriptor, 1, 0) == 1 && (descriptor.revents & POLLIN);
-  }));
+  ASSERT_EQ(spawned.get_future().wait_for(2s), std::future_status::ready) << child_output();
+  const auto children_ready = until([&]() {
+    if (!survivor_ready) {
+      read_survivor();
+    }
+    return survivor_ready && fs::exists(ready_path);
+  });
+  ASSERT_TRUE(children_ready) << "Descendant startup marker received: " << survivor_ready << '\n'
+                              << child_output();
   ASSERT_TRUE(primary.has_value());
-  EXPECT_EQ(getpgid(primary->id()), getpgrp());
+  EXPECT_EQ(getpgid(primary->id()), alternate_pgid);
   std::error_code error;
   ASSERT_TRUE(primary->running(error));
   ASSERT_FALSE(error);
-  EXPECT_FALSE(survivor_closed());
+  const auto survivor_read = read_survivor();
+  const auto survivor_error = errno;
+  ASSERT_EQ(survivor_read, -1);
+  ASSERT_EQ(survivor_error, EAGAIN);
 
   stopping = std::async(std::launch::async, []() {
     return rtsp_stream::stop_process_application();
@@ -2718,6 +2755,9 @@ await_release()
   EXPECT_FALSE(primary->running(error));
   EXPECT_FALSE(error);
   EXPECT_TRUE(until(survivor_closed));
+  EXPECT_FALSE(fs::exists(timeout_path));
+  EXPECT_TRUE(group_keeper.running(error));
+  EXPECT_FALSE(error);
   EXPECT_EQ(restores, 0);
 }
 #endif
