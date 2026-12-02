@@ -40,7 +40,7 @@ namespace platf::recovery_storage {
   namespace {
     // Win32 uses the same opaque pointer types for both read-only and mutating calls.
     using registry_handle_t = std::unique_ptr<std::remove_pointer_t<HKEY>, util::Destroy<HKEY, LSTATUS, &RegCloseKey>>;
-    using directory_handle_t = std::unique_ptr<void, util::Destroy<HANDLE, BOOL, &CloseHandle>>;
+    using file_handle_t = std::unique_ptr<void, util::Destroy<HANDLE, BOOL, &CloseHandle>>;
     using local_ptr_t = std::unique_ptr<void, util::Destroy<HLOCAL, HLOCAL, &LocalFree>>;
     using known_path_t = util::safe_ptr<void, &CoTaskMemFree>;
     template<class T>
@@ -415,7 +415,7 @@ namespace platf::recovery_storage {
     };
 
     struct directory_t {
-      directory_handle_t handle;
+      file_handle_t handle;
       std::wstring dos_path;
       std::wstring volume_path;
       std::optional<policy_e> policy;  ///< Omitted only for ancestors outside a private test fixture.
@@ -522,7 +522,7 @@ namespace platf::recovery_storage {
           policy.reset();
         }
 #endif
-        directory_t directory {directory_handle_t {handle}, dos_path, volume_path, policy, {}};
+        directory_t directory {file_handle_t {handle}, dos_path, volume_path, policy, {}};
         if (index == 0) {
           std::array<wchar_t, 16> filesystem {};
           if (!GetVolumeInformationByHandleW(handle, nullptr, 0, nullptr, nullptr, nullptr, filesystem.data(), filesystem.size())) {
@@ -543,6 +543,60 @@ namespace platf::recovery_storage {
         directories.push_back(std::move(directory));
       }
       return directories;
+    }
+
+    struct leaf_snapshot_t {
+      file_id_t id;
+      LONGLONG change_time;
+      DWORD attributes;
+      security_snapshot_t security;
+      bool operator==(const leaf_snapshot_t &) const = default;
+    };
+
+    result_t<file_handle_t> open_leaf(const directory_t &directory) {
+      const auto path = directory.volume_path + L'\\' + journal_name;
+      // FILE_READ_DATA makes NTFS enforce sharing for this open even though we only query metadata.
+      const auto handle = CreateFileW(path.c_str(), FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (handle == INVALID_HANDLE_VALUE) {
+        return std::unexpected(GetLastError() == ERROR_FILE_NOT_FOUND ? error_e::incomplete : error_e::unreadable);
+      }
+      return file_handle_t {handle};
+    }
+
+    result_t<leaf_snapshot_t> observe_leaf(HANDLE handle, const directory_t &directory, PSID fixture_owner) {
+      FILE_BASIC_INFO before {}, after {};
+      FILE_ATTRIBUTE_TAG_INFO tags {};
+      FILE_STANDARD_INFO standard {};
+      FILE_ID_INFO native_id {};
+      if (GetFileType(handle) != FILE_TYPE_DISK) {
+        return std::unexpected(error_e::unsafe);
+      }
+      if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &before, sizeof(before)) || !GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tags, sizeof(tags)) || !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) || !GetFileInformationByHandleEx(handle, FileIdInfo, &native_id, sizeof(native_id))) {
+        return std::unexpected(error_e::unreadable);
+      }
+      constexpr auto nonregular = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE;
+      file_id_t id {native_id.VolumeSerialNumber};
+      std::ranges::copy(native_id.FileId.Identifier, id.file_id.begin());
+      if ((tags.FileAttributes & nonregular) || tags.ReparseTag || standard.Directory || standard.DeletePending || standard.NumberOfLinks != 1 || id.volume_serial != directory.snapshot.id.volume_serial || !nonzero(id.file_id)) {
+        return std::unexpected(error_e::unsafe);
+      }
+      for (const auto mode : {VOLUME_NAME_DOS, VOLUME_NAME_GUID}) {
+        const auto &parent = mode == VOLUME_NAME_DOS ? directory.dos_path : directory.volume_path;
+        if (const auto path = check_final_path(handle, mode, parent + L'\\' + journal_name); !path) {
+          return std::unexpected(path.error());
+        }
+      }
+      auto security = observe_security(handle, SE_FILE_OBJECT, policy_e::product, fixture_owner);
+      if (!security) {
+        return std::unexpected(security.error());
+      }
+      if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &after, sizeof(after))) {
+        return std::unexpected(error_e::unreadable);
+      }
+      if (before.ChangeTime.QuadPart != after.ChangeTime.QuadPart || before.FileAttributes != tags.FileAttributes || after.FileAttributes != tags.FileAttributes) {
+        return std::unexpected(error_e::changed);
+      }
+      return leaf_snapshot_t {id, after.ChangeTime.QuadPart, tags.FileAttributes, std::move(*security)};
     }
   }  // namespace
 
@@ -618,6 +672,47 @@ namespace platf::recovery_storage {
     }
 
 #ifdef SUNSHINE_TESTS
+    static result_t<provisioned_leaf_t> inspect_leaf(const inputs_t &inputs, const std::function<void()> &between_scans = {}) {
+#else
+    static result_t<provisioned_leaf_t> inspect_leaf(const inputs_t &inputs) {
+#endif
+      auto retained = scan(inputs);
+      if (!retained) {
+        return std::unexpected(retained.error());
+      }
+      const auto &directory = retained->directories.back();
+      const auto owner = retained->fixture_owner.get();
+      const auto held = open_leaf(directory);
+      if (!held) {
+        return std::unexpected(held.error());
+      }
+      const auto first = observe_leaf(held->get(), directory, owner);
+      if (!first) {
+        return std::unexpected(first.error());
+      }
+#ifdef SUNSHINE_TESTS
+      if (between_scans) {
+        between_scans();
+      }
+#endif
+      if (!still_matches(*retained)) {
+        return std::unexpected(error_e::changed);
+      }
+
+      // A retained handle can still describe a displaced file. Check the name afresh as well.
+      const auto fresh = open_leaf(directory);
+      if (!fresh) {
+        return std::unexpected(error_e::changed);
+      }
+      const auto reopened = observe_leaf(fresh->get(), directory, owner);
+      const auto current = observe_leaf(held->get(), directory, owner);
+      if (!reopened || !current || *reopened != *first || *current != *first) {
+        return std::unexpected(error_e::changed);
+      }
+      return provisioned_leaf_t {retained->manifest, std::move(retained->journal), first->id};
+    }
+
+#ifdef SUNSHINE_TESTS
     static result_t<observation_t> inspect(const inputs_t &inputs, const std::function<void()> &between_scans = {}) {
 #else
     static result_t<observation_t> inspect(const inputs_t &inputs) {
@@ -664,6 +759,10 @@ std::expected<observation_t, error_e> inspect_machine_storage() {
   return inspector_t::inspect({});
 }
 
+std::expected<provisioned_leaf_t, error_e> inspect_machine_provisioned_leaf() {
+  return inspector_t::inspect_leaf({});
+}
+
 #ifdef SUNSHINE_TESTS
 std::pair<HKEY, HANDLE> observation_t::test_handles() const {
   return {state_->registry.back().handle.get(), state_->directories.back().handle.get()};
@@ -671,6 +770,10 @@ std::pair<HKEY, HANDLE> observation_t::test_handles() const {
 
 std::expected<observation_t, error_e> test::inspect(const roots_t &roots, const std::function<void()> &between_scans) {
   return inspector_t::inspect({roots}, between_scans);
+}
+
+std::expected<provisioned_leaf_t, error_e> test::inspect_provisioned_leaf(const roots_t &roots, const std::function<void()> &between_scans) {
+  return inspector_t::inspect_leaf({roots}, between_scans);
 }
 #endif
 }  // namespace platf::recovery_storage

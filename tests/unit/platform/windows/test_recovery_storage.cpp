@@ -62,12 +62,12 @@ namespace {
     return sid;
   }
 
-  directory_id_t directory_id(HANDLE handle) {
+  file_id_t file_id(HANDLE handle) {
     FILE_ID_INFO info {};
     if (!GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info))) {
       return {};
     }
-    directory_id_t identity {};
+    file_id_t identity {};
     identity.volume_serial = info.VolumeSerialNumber;
     std::ranges::copy(info.FileId.Identifier, identity.file_id.begin());
     return identity;
@@ -118,7 +118,23 @@ namespace {
     return CreateDirectoryW(path.c_str(), &security);
   }
 
-  native_handle_t open_directory(const fs::path &path, DWORD access = FILE_READ_ATTRIBUTES | READ_CONTROL) {
+  bool create_file(const fs::path &path, const std::wstring &sddl, std::string_view contents = {}) {
+    PSECURITY_DESCRIPTOR raw {};
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw, nullptr)) {
+      return false;
+    }
+    const local_ptr_t descriptor {raw};
+    SECURITY_ATTRIBUTES security {sizeof(SECURITY_ATTRIBUTES), raw, FALSE};
+    const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      return false;
+    }
+    const native_handle_t file {handle};
+    DWORD written {};
+    return contents.empty() || (WriteFile(file.get(), contents.data(), contents.size(), &written, nullptr) && written == contents.size());
+  }
+
+  native_handle_t open_existing(const fs::path &path, DWORD access = FILE_READ_ATTRIBUTES | READ_CONTROL) {
     const auto handle = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     return native_handle_t {handle == INVALID_HANDLE_VALUE ? nullptr : handle};
   }
@@ -166,9 +182,9 @@ namespace {
       recovery = create_key(product.get(), L"DisplayRecovery", registry_sddl());
       ASSERT_TRUE(recovery);
 
-      const auto directory = open_directory(recovery_path());
+      const auto directory = open_existing(recovery_path());
       ASSERT_TRUE(directory);
-      ASSERT_NE(directory_id(directory.get()), directory_id_t {});
+      ASSERT_NE(file_id(directory.get()), directory_id_t {});
       ASSERT_EQ(write_manifest(manifest()), ERROR_SUCCESS);
     }
 
@@ -204,10 +220,14 @@ namespace {
       return product_path() / L"DisplayRecovery";
     }
 
+    fs::path journal_path() const {
+      return recovery_path() / L"owned.state";
+    }
+
     std::array<BYTE, 64> manifest(mode_e mode = mode_e::native_only) const {
-      const auto directory = open_directory(recovery_path());
+      const auto directory = open_existing(recovery_path());
       EXPECT_TRUE(directory);
-      const auto id = directory_id(directory.get());
+      const auto id = file_id(directory.get());
       const std::string_view family = "MirandaRecovery";
       std::array<BYTE, 64> data {};
       std::ranges::copy(family, data.begin());
@@ -248,6 +268,12 @@ namespace {
       EXPECT_EQ(observation.error(), error);
     }
 
+    void refuses_leaf(error_e error) const {
+      const auto leaf = test::inspect_provisioned_leaf(roots);
+      ASSERT_FALSE(leaf);
+      EXPECT_EQ(leaf.error(), error);
+    }
+
     test::roots_t roots;
     registry_handle_t anchor, software, product, recovery;
     bool directory_created {};
@@ -264,7 +290,7 @@ namespace {
       EXPECT_EQ(observed.installation().mode, mode);
       EXPECT_EQ(observed.installation().deployment_id.front(), 0x3b);
       EXPECT_EQ(observed.installation().deployment_id.back(), 0xe5);
-      EXPECT_EQ(observed.installation().directory, directory_id(directory));
+      EXPECT_EQ(observed.installation().directory, file_id(directory));
       EXPECT_EQ(observed.journal_path(), recovery_path() / L"owned.state");
       EXPECT_EQ(RegQueryValueExW(key, L"Manifest", nullptr, nullptr, nullptr, nullptr), ERROR_SUCCESS);
       EXPECT_EQ(RegSetValueExW(key, L"forbidden", 0, REG_BINARY, nullptr, 0), ERROR_ACCESS_DENIED);
@@ -274,6 +300,124 @@ namespace {
       EXPECT_TRUE(observed.recheck());
       EXPECT_FALSE(fs::exists(observed.journal_path()));
     }
+  }
+
+  TEST_F(RecoveryStorageTest, ProvisionedLeafRequiresAnExistingRegularFile) {
+    refuses_leaf(error_e::incomplete);
+    EXPECT_FALSE(fs::exists(journal_path()));
+
+    ASSERT_TRUE(create_directory(journal_path(), directory_sddl()));
+    refuses_leaf(error_e::unsafe);
+    EXPECT_TRUE(fs::is_directory(journal_path()));
+    EXPECT_TRUE(test::inspect(roots));
+  }
+
+  TEST_F(RecoveryStorageTest, ProvisionedLeafChecksItsOwnProtectionAndLinkCount) {
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl(L"(A;;FR;;;BU)")));
+    refuses_leaf(error_e::unsafe);
+
+    {
+      const auto file = open_existing(journal_path(), WRITE_DAC | READ_CONTROL);
+      ASSERT_TRUE(file);
+      ASSERT_EQ(set_dacl(file.get(), SE_FILE_OBJECT, directory_sddl(), false), ERROR_SUCCESS);
+      refuses_leaf(error_e::unsafe);
+      ASSERT_EQ(set_dacl(file.get(), SE_FILE_OBJECT, directory_sddl()), ERROR_SUCCESS);
+    }
+    EXPECT_TRUE(test::inspect_provisioned_leaf(roots));
+
+    const auto alias = recovery_path() / L"other.state";
+    ASSERT_TRUE(CreateHardLinkW(alias.c_str(), journal_path().c_str(), nullptr)) << GetLastError();
+    refuses_leaf(error_e::unsafe);
+    EXPECT_TRUE(fs::exists(alias));
+    ASSERT_TRUE(fs::remove(alias));
+    EXPECT_TRUE(test::inspect_provisioned_leaf(roots));
+  }
+
+  TEST_F(RecoveryStorageTest, ProvisionedLeafRejectsFileSymlinks) {
+    const auto target = recovery_path() / L"other.state";
+    ASSERT_TRUE(create_file(target, directory_sddl(), "retained target"));
+    if (!CreateSymbolicLinkW(journal_path().c_str(), target.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+      const auto error = GetLastError();
+      if (error == ERROR_PRIVILEGE_NOT_HELD || error == ERROR_ACCESS_DENIED) {
+        GTEST_SKIP() << "Creating a symlink requires Developer Mode or the applicable privilege";
+      }
+      FAIL() << "Could not create file symlink fixture, error " << error;
+    }
+    refuses_leaf(error_e::unsafe);
+    EXPECT_TRUE(fs::is_symlink(journal_path()));
+    EXPECT_EQ(read_file(target), "retained target");
+  }
+
+  TEST_F(RecoveryStorageTest, ProvisionedLeafReportsSharingAndAccessFailures) {
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl(), "pending state"));
+    {
+      const auto writer = open_existing(journal_path(), FILE_WRITE_DATA);
+      ASSERT_TRUE(writer);
+      refuses_leaf(error_e::unreadable);
+    }
+
+    const auto file = open_existing(journal_path(), WRITE_DAC | READ_CONTROL);
+    ASSERT_TRUE(file);
+    const auto deny_read = L"D:P(D;;0x1;;;" + roots.fixture_owner_sid + L")(A;;FA;;;" + roots.fixture_owner_sid + L")(A;;FA;;;BA)";
+    ASSERT_EQ(set_dacl(file.get(), SE_FILE_OBJECT, deny_read), ERROR_SUCCESS);
+    const auto denied = describe_security(file.get(), SE_FILE_OBJECT);
+    ASSERT_FALSE(denied.empty());
+    refuses_leaf(error_e::unreadable);
+    EXPECT_TRUE(denied == describe_security(file.get(), SE_FILE_OBJECT));
+    ASSERT_EQ(set_dacl(file.get(), SE_FILE_OBJECT, directory_sddl()), ERROR_SUCCESS);
+    EXPECT_EQ(read_file(journal_path()), "pending state");
+    EXPECT_TRUE(test::inspect_provisioned_leaf(roots));
+  }
+
+  TEST_F(RecoveryStorageTest, ProvisionedLeafPinsTheNameDuringObservationThenAcceptsAReplacement) {
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl()));
+    const auto saved = recovery_path() / L"saved.state";
+    const auto initial = test::inspect_provisioned_leaf(roots, [&] {
+      EXPECT_FALSE(MoveFileExW(journal_path().c_str(), saved.c_str(), 0));
+      EXPECT_EQ(GetLastError(), ERROR_SHARING_VIOLATION);
+    });
+    ASSERT_TRUE(initial) << static_cast<int>(initial.error());
+    EXPECT_EQ(initial->installation.mode, mode_e::native_only);
+    EXPECT_EQ(initial->journal_path, journal_path());
+    {
+      const auto file = open_existing(journal_path());
+      ASSERT_TRUE(file);
+      EXPECT_EQ(initial->journal_id, file_id(file.get()));
+    }
+    ASSERT_TRUE(MoveFileExW(journal_path().c_str(), saved.c_str(), 0)) << GetLastError();
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl(), "pending state"));
+    const auto replacement = test::inspect_provisioned_leaf(roots);
+    ASSERT_TRUE(replacement) << static_cast<int>(replacement.error());
+    EXPECT_EQ(initial->installation, replacement->installation);
+    EXPECT_NE(initial->journal_id, replacement->journal_id);
+    EXPECT_EQ(fs::file_size(saved), 0u);
+    EXPECT_EQ(read_file(journal_path()), "pending state");
+  }
+
+  TEST_F(RecoveryStorageTest, ProvisionedLeafDetectsProtectionAndInstallationChanges) {
+    ASSERT_TRUE(create_file(journal_path(), directory_sddl(), "pending state"));
+    const auto file = open_existing(journal_path(), WRITE_DAC | READ_CONTROL);
+    ASSERT_TRUE(file);
+    const auto before = describe_security(file.get(), SE_FILE_OBJECT);
+    ASSERT_FALSE(before.empty());
+    const auto reordered = L"D:P(A;;FA;;;BA)(A;;FA;;;" + roots.fixture_owner_sid + L")";
+    const auto protection_change = test::inspect_provisioned_leaf(roots, [&] {
+      ASSERT_EQ(set_dacl(file.get(), SE_FILE_OBJECT, reordered), ERROR_SUCCESS);
+    });
+    ASSERT_FALSE(protection_change);
+    EXPECT_EQ(protection_change.error(), error_e::changed);
+    EXPECT_TRUE(before != describe_security(file.get(), SE_FILE_OBJECT));
+    EXPECT_TRUE(test::inspect_provisioned_leaf(roots));
+
+    const auto manifest_change = test::inspect_provisioned_leaf(roots, [&] {
+      ASSERT_EQ(write_manifest(manifest(mode_e::recovery_managed)), ERROR_SUCCESS);
+    });
+    ASSERT_FALSE(manifest_change);
+    EXPECT_EQ(manifest_change.error(), error_e::changed);
+    const auto current = test::inspect_provisioned_leaf(roots);
+    ASSERT_TRUE(current) << static_cast<int>(current.error());
+    EXPECT_EQ(current->installation.mode, mode_e::recovery_managed);
+    EXPECT_EQ(read_file(journal_path()), "pending state");
   }
 
   TEST_F(RecoveryStorageTest, RefusesMalformedAndMismatchedManifestsWithoutRepair) {
@@ -367,8 +511,8 @@ namespace {
   }
 
   TEST_F(RecoveryStorageTest, WindowsAncestorRightsDifferFromProductRights) {
-    const auto ancestor = open_directory(roots.program_data, WRITE_DAC | READ_CONTROL);
-    const auto controlled = open_directory(product_path(), WRITE_DAC | READ_CONTROL);
+    const auto ancestor = open_existing(roots.program_data, WRITE_DAC | READ_CONTROL);
+    const auto controlled = open_existing(product_path(), WRITE_DAC | READ_CONTROL);
     ASSERT_TRUE(ancestor);
     ASSERT_TRUE(controlled);
     ASSERT_EQ(set_dacl(software.get(), SE_REGISTRY_KEY, registry_sddl() + L"(A;CI;KA;;;CO)(A;CI;KR;;;AC)(A;CI;KR;;;BU)"), ERROR_SUCCESS);
@@ -428,7 +572,7 @@ namespace {
   }
 
   TEST_F(RecoveryStorageTest, SharingFailureIsUnreadable) {
-    const auto writer = open_directory(recovery_path(), FILE_LIST_DIRECTORY | DELETE);
+    const auto writer = open_existing(recovery_path(), FILE_LIST_DIRECTORY | DELETE);
     ASSERT_TRUE(writer);
     refuses(error_e::unreadable);
   }
@@ -450,7 +594,7 @@ namespace {
 
     auto clean = test::inspect(roots);
     ASSERT_TRUE(clean) << static_cast<int>(clean.error());
-    const auto ancestor = open_directory(roots.program_data, WRITE_DAC | READ_CONTROL);
+    const auto ancestor = open_existing(roots.program_data, WRITE_DAC | READ_CONTROL);
     ASSERT_TRUE(ancestor);
     const auto before = describe_security(ancestor.get(), SE_FILE_OBJECT);
     ASSERT_FALSE(before.empty());
@@ -473,12 +617,11 @@ namespace {
       std::pair {L"owned.state.backup-private", "retained prior state"}
     };
     for (const auto &[name, content] : material) {
-      std::ofstream output {recovery_path() / name, std::ios::binary};
-      ASSERT_TRUE(output << content);
+      ASSERT_TRUE(create_file(recovery_path() / name, directory_sddl(), content));
     }
-    const auto directory = open_directory(recovery_path());
+    const auto directory = open_existing(recovery_path());
     ASSERT_TRUE(directory);
-    const auto original_id = directory_id(directory.get());
+    const auto original_id = file_id(directory.get());
     const auto directory_acl = describe_security(directory.get(), SE_FILE_OBJECT);
     const auto key_acl = describe_security(recovery.get(), SE_REGISTRY_KEY);
     ASSERT_FALSE(directory_acl.empty());
@@ -489,7 +632,7 @@ namespace {
         EXPECT_EQ(read_file(recovery_path() / name), content);
       }
       EXPECT_EQ(std::distance(fs::directory_iterator {recovery_path()}, fs::directory_iterator {}), material.size());
-      EXPECT_EQ(directory_id(directory.get()), original_id);
+      EXPECT_EQ(file_id(directory.get()), original_id);
       EXPECT_EQ(describe_security(directory.get(), SE_FILE_OBJECT), directory_acl);
       EXPECT_EQ(describe_security(recovery.get(), SE_REGISTRY_KEY), key_acl);
       std::array<BYTE, 64> bytes {};
@@ -504,12 +647,14 @@ namespace {
     const auto observed = test::inspect(roots);
     ASSERT_TRUE(observed) << static_cast<int>(observed.error());
     EXPECT_TRUE(observed->recheck());
+    EXPECT_TRUE(test::inspect_provisioned_leaf(roots));
     check_unchanged(input);
 
     auto unsupported = input;
     unsupported[18] = 2;
     ASSERT_EQ(write_manifest(unsupported), ERROR_SUCCESS);
     refuses(error_e::unsafe);
+    refuses_leaf(error_e::unsafe);
     check_unchanged(unsupported);
   }
 }  // namespace

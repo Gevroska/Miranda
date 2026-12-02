@@ -39,12 +39,14 @@ namespace platf::recovery_storage {
     unreadable  ///< A required read or platform facility failed.
   };
 
-  /** @brief NTFS identity as reported by FileIdInfo. */
-  struct directory_id_t {
+  /** @brief NTFS object identity as reported by FileIdInfo. */
+  struct file_id_t {
     std::uint64_t volume_serial {};  ///< Full volume serial from FileIdInfo.
     std::array<std::uint8_t, 16> file_id {};  ///< FileIdInfo identifier in byte order returned by Windows.
-    bool operator==(const directory_id_t &) const = default;
+    bool operator==(const file_id_t &) const = default;
   };
+
+  using directory_id_t = file_id_t;  ///< Identity recorded for the bound recovery directory.
 
   /** @brief Fields read from the validated version-one installation manifest. */
   struct installation_t {
@@ -52,6 +54,13 @@ namespace platf::recovery_storage {
     std::array<std::uint8_t, 16> deployment_id;  ///< Nonzero opaque UUID bytes.
     directory_id_t directory;  ///< Binding to the actual recovery directory.
     bool operator==(const installation_t &) const = default;
+  };
+
+  /** @brief Values observed from a protected installation and its provisioned journal leaf. */
+  struct provisioned_leaf_t {
+    installation_t installation;  ///< Checked manifest and directory binding.
+    std::filesystem::path journal_path;  ///< Fixed journal path within the bound directory.
+    file_id_t journal_id;  ///< Identity of the existing leaf during this observation.
   };
 
   /**
@@ -95,6 +104,14 @@ namespace platf::recovery_storage {
   /** @brief Inspect the fixed machine installation using only read and security-query access. */
   std::expected<observation_t, error_e> inspect_machine_storage();
 
+  /**
+   * @brief Verify the fixed machine installation and its existing protected journal leaf.
+   * @details Checks the file's path, type, link count, ownership and DACL. Journal contents and
+   * neighboring files are untouched. All handles are closed before return. Each call checks a
+   * fresh identity, and its result is bounded to this observation of mutable state.
+   */
+  std::expected<provisioned_leaf_t, error_e> inspect_machine_provisioned_leaf();
+
 #ifdef SUNSHINE_TESTS
   namespace test {
     /** @brief Substitute private fixture roots and, when required, the fixture owner's SID. */
@@ -106,6 +123,9 @@ namespace platf::recovery_storage {
 
     /** @brief Run the real reader on private roots with an optional between-scan race hook. */
     std::expected<observation_t, error_e> inspect(const roots_t &roots, const std::function<void()> &between_scans = {});
+
+    /** @brief Inspect the provisioned leaf on private roots with an optional between-scan race hook. */
+    std::expected<provisioned_leaf_t, error_e> inspect_provisioned_leaf(const roots_t &roots, const std::function<void()> &between_scans = {});
   }  // namespace test
 #endif
 }  // namespace platf::recovery_storage
