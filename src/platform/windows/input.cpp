@@ -1024,10 +1024,10 @@ namespace platf {
     return raw->vigem->alloc_gamepad_internal(id, feedback_queue, selectedGamepadType);
   }
 
-  int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue) {
+  int rebind_gamepad(input_t &input, const gamepad_id_t &id, feedback_queue_t feedback_queue, const gamepad_arrival_t *arrival) {
     auto raw = (input_raw_t *) input.get();
 
-    if (raw->nonary_gamepads && raw->nonary_gamepads->rebind(id, feedback_queue)) {
+    if (raw->nonary_gamepads && raw->nonary_gamepads->rebind(id, feedback_queue, arrival)) {
       return 0;
     }
 

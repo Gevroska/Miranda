@@ -214,7 +214,7 @@ namespace platf::nonary {
     return true;
   }
 
-  bool gamepads_t::rebind(const gamepad_id_t &id, feedback_queue_t feedback) {
+  bool gamepads_t::rebind(const gamepad_id_t &id, feedback_queue_t feedback, const gamepad_arrival_t *arrival) {
     if (!valid_slot(id.globalIndex)) {
       return false;
     }
@@ -223,7 +223,13 @@ namespace platf::nonary {
     if (!slot) {
       return false;
     }
+    if (arrival) {
+      slot->client_capabilities = arrival->capabilities;
+    }
     if (slot->client_index == id.clientRelativeIndex && slot->feedback == feedback) {
+      if (arrival) {
+        slot->request_motion();
+      }
       return true;
     }
     const auto index = static_cast<std::uint32_t>(id.globalIndex);

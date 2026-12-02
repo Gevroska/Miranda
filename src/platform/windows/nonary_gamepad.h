@@ -93,8 +93,8 @@ namespace platf::nonary {
      */
     bool allocate(const gamepad_id_t &id, std::string_view configured, const gamepad_arrival_t &metadata, feedback_queue_t feedback);
 
-    /** @brief Change the feedback destination of a retained controller, if present. */
-    bool rebind(const gamepad_id_t &id, feedback_queue_t feedback);
+    /** @brief Change the feedback destination or refresh capabilities of a retained controller. */
+    bool rebind(const gamepad_id_t &id, feedback_queue_t feedback, const gamepad_arrival_t *arrival);
 
     /** @brief Release the controller if this backend owns the slot. */
     bool release(int nr);
