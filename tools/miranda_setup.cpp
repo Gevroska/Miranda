@@ -242,9 +242,11 @@ namespace {
     const auto count = std::min(max_diagnostics, preview.issues.size());
     output["diagnostics_truncated"] = count < preview.issues.size();
     auto &diagnostics = output["diagnostics"];
-    for (std::size_t i = 0; i < count; ++i) {
-      const auto &issue = preview.issues[i];
+    const auto append = [&](const migration::issue &issue, bool blocking) {
       json item {{"document", document_name(issue.source)}, {"code", diagnostic_code(issue.code)}};
+      if (blocking) {
+        item["blocking"] = true;
+      }
       if (issue.position) {
         item["position"] = *issue.position;
       }
@@ -252,6 +254,24 @@ namespace {
         item["field"] = field;
       }
       diagnostics.push_back(std::move(item));
+    };
+    for (const auto index : preview.blocking_issues) {
+      append(preview.issues.at(index), true);
+    }
+    for (std::size_t i = 0; i < preview.issues.size() && diagnostics.size() < count; ++i) {
+      if (std::ranges::find(preview.blocking_issues, i) == preview.blocking_issues.end()) {
+        append(preview.issues[i], false);
+      }
+    }
+  }
+
+  int write_response(std::string_view serialized, exit_code desired) noexcept {
+    try {
+      std::cout << serialized << '\n'
+                << std::flush;
+      return static_cast<int>(std::cout ? desired : exit_code::internal_error);
+    } catch (...) {
+      return static_cast<int>(exit_code::internal_error);
     }
   }
 }  // namespace
@@ -260,17 +280,17 @@ int wmain(int argc, wchar_t *argv[]) {
   try {
     const auto input = parse_arguments(argc, argv);
     if (!input) {
-      std::cout << response("invalid_arguments", {}).dump() << '\n';
-      return static_cast<int>(exit_code::invalid_arguments);
+      return write_response(response("invalid_arguments", {}).dump(), exit_code::invalid_arguments);
     }
     const auto preview = migration::read_preview(*input->format, input->settings, input->apps);
     auto output = response(preview.ready ? "preview_ready" : "source_rejected", *input);
     append_diagnostics(output, preview);
-    std::cout << output.dump() << '\n';
-    return static_cast<int>(preview.ready ? exit_code::ready : exit_code::source_rejected);
+    return write_response(output.dump(), preview.ready ? exit_code::ready : exit_code::source_rejected);
   } catch (const std::exception &) {
     // Keep exception text out of redirected installer diagnostics.
-    std::cout << R"({"schema":1,"operation":"migration-preview","status":"internal_error","coverage":"none","selected":[],"diagnostics":[],"diagnostics_truncated":false})" << '\n';
-    return static_cast<int>(exit_code::internal_error);
+    return write_response(
+      R"({"schema":1,"operation":"migration-preview","status":"internal_error","coverage":"none","selected":[],"diagnostics":[],"diagnostics_truncated":false})",
+      exit_code::internal_error
+    );
   }
 }

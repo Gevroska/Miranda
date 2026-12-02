@@ -12,13 +12,14 @@ Select `apollo` or `sunshine` explicitly. Supply `--settings`, `--apps`, or both
 
 The command writes one schema-versioned JSON object to stdout. `coverage` describes the selection and has the values `none`, `partial` or `complete`. A partial preview covers one document. Complete coverage means the caller selected both documents. Only `status: "preview_ready"` indicates that the selected inputs passed preview. Publication is a separate operation that requires both reviewed candidates and an eligible destination.
 
-Diagnostics contain a `document`, a stable `code`, an optional one-based source `position` and an optional fixed `field` label. A settings position is a line number. An application position is a catalog row number. Unknown source-controlled field names are withheld. The report includes up to 100 diagnostics and sets `diagnostics_truncated` when more were available. Stdout carries status and diagnostics only.
+Diagnostics contain a `document`, a stable `code`, an optional one-based source `position` and an optional fixed `field` label. A settings position is a line number. An application position is a catalog row number. Unknown source-controlled field names are withheld. The rejection reason for each failed document appears first with `blocking: true`. The report includes up to 100 diagnostics and sets `diagnostics_truncated` when more were available. Stdout carries status and diagnostics only.
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
 | `0` | `preview_ready` | Conversion of all selected documents succeeded. Review any diagnostics. |
 | `2` | `invalid_arguments` | The command, format, option set or path syntax was invalid. |
 | `3` | `source_rejected` | A selected source could not be read or converted. |
-| `70` | `internal_error` | Preview stopped on an unexpected error. |
+| `70` | `internal_error` | Preview stopped on an unexpected error or could not write the report completely. An output failure may leave stdout empty or incomplete. |
 
 Build the executable with `cmake --build <build-directory> --target miranda-setup`. Run the process regressions with `cmake --build <build-directory> --target test-miranda-setup-preview`.
+Windows CI passes its configured Python interpreter to the same test script to exercise the subprocess with an unwritable stdout handle.

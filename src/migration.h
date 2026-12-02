@@ -63,6 +63,7 @@ namespace migration {
     std::optional<std::string> settings;  ///< Converted sunshine.conf bytes, potentially containing commands.
     std::optional<std::string> applications;  ///< Converted apps.json bytes, potentially containing commands.
     std::vector<issue> issues;  ///< Omitted fields, compatibility notes and blocking failures.
+    std::vector<std::size_t> blocking_issues;  ///< Indices into issues identifying the reason each selected document was rejected.
   };
 
   /**

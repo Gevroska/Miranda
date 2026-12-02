@@ -16,6 +16,9 @@ set(SUNSHINE_APPS "${FIXTURE}/Sunshine applications.json")
 set(MALFORMED "${FIXTURE}/malformed source.json")
 set(OVERSIZED "${FIXTURE}/oversized source.conf")
 set(NOISY "${FIXTURE}/many diagnostics.conf")
+set(NOISY_APPS "${FIXTURE}/many application diagnostics.json")
+set(REJECTED_NOISY_APPS "${FIXTURE}/invalid after many application diagnostics.json")
+set(MALFORMED_SETTINGS "${FIXTURE}/malformed source.conf")
 
 file(WRITE "${SETTINGS}" [=[keyboard = false
 sunshine_name = REDACTED_HOST_VALUE
@@ -39,6 +42,10 @@ file(WRITE "${OVERSIZED}" "${padding}")
 unset(padding)
 string(REPEAT "REDACTED_NOISY_KEY = REDACTED_NOISY_VALUE\n" 105 repeated_setting)
 file(WRITE "${NOISY}" "${repeated_setting}")
+file(WRITE "${MALFORMED_SETTINGS}" "REDACTED_MALFORMED_SETTING\n")
+string(REPEAT [=[{"name":"Example","REDACTED_UNKNOWN_APP_FIELD":true},]=] 105 warning_rows)
+file(WRITE "${NOISY_APPS}" "{\"apps\":[${warning_rows}{\"name\":\"Final\"}]}")
+file(WRITE "${REJECTED_NOISY_APPS}" "{\"apps\":[${warning_rows}{\"name\":42}]}")
 file(SHA256 "${SETTINGS}" settings_before)
 file(SHA256 "${APPS}" apps_before)
 
@@ -81,7 +88,7 @@ function(invoke name expected_code expected_status expected_coverage)
     message(STATUS "${name} passed")
 endfunction()
 
-# Check that a diagnostic has the expected code and label policy.
+# Check that a diagnostic has the expected code and label policy. A fourth argument requires a blocker.
 function(require_diagnostic expected_document expected_code expected_field)
     string(JSON count LENGTH "${report}" diagnostics)
     if(count EQUAL 0)
@@ -95,6 +102,12 @@ function(require_diagnostic expected_document expected_code expected_field)
             string(JSON field ERROR_VARIABLE field_error GET "${report}" diagnostics ${index} field)
             if((expected_field STREQUAL "" AND NOT field_error STREQUAL "NOTFOUND") OR
                (field_error STREQUAL "NOTFOUND" AND field STREQUAL expected_field))
+                if(ARGC GREATER 3)
+                    string(JSON blocking ERROR_VARIABLE blocker_error GET "${report}" diagnostics ${index} blocking)
+                    if(NOT blocker_error STREQUAL "NOTFOUND" OR NOT blocking)
+                        continue()
+                    endif()
+                endif()
                 return()
             endif()
         endif()
@@ -148,11 +161,43 @@ require_diagnostic(settings read_failed "")
 invoke(oversized-source 3 source_rejected partial migration-preview --format sunshine --settings "${OVERSIZED}")
 require_diagnostic(settings size_limit "")
 
+invoke(blocking-settings-after-app-warnings 3 source_rejected complete migration-preview
+    --format sunshine --settings "${MALFORMED_SETTINGS}" --apps "${NOISY_APPS}")
+require_diagnostic(settings malformed_document "" BLOCKING)
+
+invoke(two-blockers-after-app-warnings 3 source_rejected complete migration-preview
+    --format sunshine --settings "${MALFORMED_SETTINGS}" --apps "${REJECTED_NOISY_APPS}")
+require_diagnostic(applications invalid_value name BLOCKING)
+require_diagnostic(settings malformed_document "" BLOCKING)
+string(JSON count LENGTH "${report}" diagnostics)
+string(JSON truncated GET "${report}" diagnostics_truncated)
+if(NOT count EQUAL 100 OR NOT truncated)
+    message(FATAL_ERROR "The report lost its diagnostic bound while retaining both blockers.")
+endif()
+
+invoke(read-and-parse-blockers 3 source_rejected complete migration-preview
+    --format sunshine --settings "${FIXTURE}/missing.conf" --apps "${MALFORMED}")
+require_diagnostic(settings read_failed "" BLOCKING)
+require_diagnostic(applications malformed_document catalog BLOCKING)
+
 invoke(bounded-diagnostics 0 preview_ready partial migration-preview --format sunshine --settings "${NOISY}")
 string(JSON count LENGTH "${report}" diagnostics)
 string(JSON truncated GET "${report}" diagnostics_truncated)
 if(NOT count EQUAL 100 OR NOT truncated)
     message(FATAL_ERROR "The diagnostic count or truncation property was incorrect.")
+endif()
+
+if(DEFINED PREVIEW_TEST_PYTHON)
+    execute_process(
+        COMMAND "${PREVIEW_TEST_PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/test_miranda_setup_stdout.py"
+            "${SETUP_EXECUTABLE}" "${SETTINGS}"
+        WORKING_DIRECTORY "${CWD}"
+        RESULT_VARIABLE output_test_result
+        TIMEOUT 20
+    )
+    if(NOT "${output_test_result}" STREQUAL "0")
+        message(FATAL_ERROR "The migration preview output failure test failed.")
+    endif()
 endif()
 
 file(SHA256 "${SETTINGS}" settings_after)

@@ -740,10 +740,12 @@ namespace migration {
       return bytes;
     }
 
-    preview_result make_preview(source_format format, std::optional<std::string_view> settings, std::optional<std::string_view> applications, bool canonical_input) {
-      preview_result result;
+    preview_result make_preview(source_format format, std::optional<std::string_view> settings, std::optional<std::string_view> applications, bool canonical_input, preview_result result = {}) {
       if (!settings && !applications) {
-        report_context {result.issues, document::input}.add(issue_code::missing_input);
+        if (result.blocking_issues.empty()) {
+          report_context {result.issues, document::input}.add(issue_code::missing_input);
+          result.blocking_issues.push_back(result.issues.size() - 1);
+        }
         return result;
       }
       const bool apollo = format == source_format::apollo;
@@ -753,6 +755,7 @@ namespace migration {
           return;
         }
         const report_context report {result.issues, source};
+        const auto initial_issues = result.issues.size();
         const auto input_limit = canonical_input ? max_candidate_bytes : max_source_bytes;
         if (bytes->size() > input_limit) {
           report.add(canonical_input ? issue_code::candidate_size_limit : issue_code::size_limit);
@@ -765,6 +768,13 @@ namespace migration {
             output.reset();
           }
         }
+        if (!output) {
+          // A converter ends a rejected document with its blocking diagnostic.
+          if (result.issues.size() == initial_issues) {
+            report.add(issue_code::malformed_document);
+          }
+          result.blocking_issues.push_back(result.issues.size() - 1);
+        }
       };
       convert(applications, result.applications, document::applications, [&](auto bytes, auto report) {
         return convert_catalog(bytes, apollo, report, scaled_apps);
@@ -772,7 +782,7 @@ namespace migration {
       convert(settings, result.settings, document::settings, [&](auto bytes, auto report) {
         return convert_settings(bytes, {apollo, scaled_apps}, report);
       });
-      result.ready = (!settings || result.settings.has_value()) && (!applications || result.applications.has_value());
+      result.ready = result.blocking_issues.empty();
       if (!result.ready) {
         result.settings.reset();
         result.applications.reset();
@@ -795,11 +805,18 @@ namespace migration {
     const std::optional<std::filesystem::path> &applications
   ) {
     preview_result result;
-    const auto settings_bytes = settings ? read_document(*settings, {result.issues, document::settings}) : std::nullopt;
-    const auto app_bytes = applications ? read_document(*applications, {result.issues, document::applications}) : std::nullopt;
-    if ((settings && !settings_bytes) || (applications && !app_bytes)) {
-      return result;
-    }
-    return preview(format, settings_bytes, app_bytes);
+    const auto read_selected = [&](const auto &path, document source) -> std::optional<std::string> {
+      if (!path) {
+        return std::nullopt;
+      }
+      auto bytes = read_document(*path, {result.issues, source});
+      if (!bytes) {
+        result.blocking_issues.push_back(result.issues.size() - 1);
+      }
+      return bytes;
+    };
+    const auto settings_bytes = read_selected(settings, document::settings);
+    const auto app_bytes = read_selected(applications, document::applications);
+    return make_preview(format, settings_bytes, app_bytes, false, std::move(result));
   }
 }  // namespace migration
