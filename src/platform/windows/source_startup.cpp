@@ -8,6 +8,9 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
+#include <format>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -28,6 +31,13 @@ namespace platf::source_startup {
   namespace {
     constexpr std::size_t owned_limit {24 * 1024 * 1024};
     constexpr std::size_t settings_limit {1024 * 1024};
+    std::once_flag runtime_inspection;
+#ifdef SUNSHINE_TESTS
+    // Most route fixtures construct an ordinary runtime directly without going through main.
+    std::atomic<runtime_status_e> published_runtime {runtime_status_e::legacy_runtime};
+#else
+    std::atomic<runtime_status_e> published_runtime {runtime_status_e::uninspected};
+#endif
 
     struct handle_t {
       HANDLE value {INVALID_HANDLE_VALUE};
@@ -117,7 +127,7 @@ namespace platf::source_startup {
       return store_state_e::completed_empty;
     }
 
-    file_t read_file(const std::filesystem::path &path, std::size_t limit, storage_t &storage) {
+    file_t read_file(const std::filesystem::path &path, std::size_t limit, storage_t &storage, const recovery_storage::file_id_t *required_id = nullptr) {
       if (!safe_absolute_path(path)) {
         return {store_state_e::unsafe_path, {}};
       }
@@ -130,6 +140,15 @@ namespace platf::source_startup {
       }
       if (!checked_handle(file.value, path, false)) {
         return {store_state_e::unsafe_path, {}};
+      }
+      if (required_id) {
+        FILE_ID_INFO id {};
+        if (!GetFileInformationByHandleEx(file.value, FileIdInfo, &id, sizeof(id))) {
+          return {store_state_e::unreadable, {}};
+        }
+        if (id.VolumeSerialNumber != required_id->volume_serial || !std::ranges::equal(id.FileId.Identifier, required_id->file_id)) {
+          return {store_state_e::unsafe_path, {}};
+        }
       }
       BY_HANDLE_FILE_INFORMATION before {};
       if (!GetFileInformationByHandle(file.value, &before)) {
@@ -177,13 +196,13 @@ namespace platf::source_startup {
       return closed && (residue || complete) ? std::make_optional(residue) : std::nullopt;
     }
 
-    storage_t read_storage(const paths_t &paths) {
+    storage_t read_storage(const paths_t &paths, const recovery_storage::file_id_t *required_journal = nullptr) {
       storage_t result;
       if (same_path(paths.owned_journal.native(), paths.ordinary_state.native())) {
         result.owned.access = result.ordinary.access = store_state_e::unsafe_path;
         return result;
       }
-      result.owned = read_file(paths.owned_journal, owned_limit, result);
+      result.owned = read_file(paths.owned_journal, owned_limit, result, required_journal);
       result.ordinary = read_file(paths.ordinary_state, settings_limit, result);
       if (result.owned.access == store_state_e::absent || result.owned.access == store_state_e::completed_empty) {
         const auto residue = transaction_residue(paths.owned_journal);
@@ -195,7 +214,7 @@ namespace platf::source_startup {
       }
       // Existing leaves are pinned against writing/replacement. Recheck missing leaves so a file
       // appearing while the other store was inspected is uncertainty, never a clear snapshot.
-      if (result.owned.access == store_state_e::absent && read_file(paths.owned_journal, owned_limit, result).access != store_state_e::absent) {
+      if (result.owned.access == store_state_e::absent && (required_journal || read_file(paths.owned_journal, owned_limit, result).access != store_state_e::absent)) {
         result.owned.access = store_state_e::unreadable;
       }
       if (result.ordinary.access == store_state_e::absent && read_file(paths.ordinary_state, settings_limit, result).access != store_state_e::absent) {
@@ -229,7 +248,12 @@ namespace platf::source_startup {
       return bytes.size() <= settings_limit && checked_json(bytes).is_object() && display_device::fromJson(bytes, state);
     }
 
-    std::optional<std::uint64_t> owned_generation(const std::string &bytes) {
+    struct owned_summary_t {
+      std::uint64_t generation;
+      std::string deployment;
+    };
+
+    std::optional<owned_summary_t> summarize_owned(const std::string &bytes) {
       if (bytes.size() > owned_limit) {
         return std::nullopt;
       }
@@ -271,20 +295,25 @@ namespace platf::source_startup {
           return std::nullopt;
         }
       }
-      return data.at("generation").get<std::uint64_t>();
+      return owned_summary_t {data.at("generation").get<std::uint64_t>(), deployment};
     }
 
     bool clear(store_state_e value) {
       return value == store_state_e::absent || value == store_state_e::completed_empty;
     }
 
-    status_t classify(const storage_t &storage) {
+    status_t classify(const storage_t &storage, std::string *owned_deployment = nullptr) {
       status_t result {.owned = storage.owned.access, .ordinary = storage.ordinary.access, .disposition = disposition_e::blocked, .exclusion_held = true};
       if (storage.owned.access == store_state_e::completed_empty && !storage.owned.bytes.empty()) {
         try {
-          const auto generation = owned_generation(storage.owned.bytes);
-          result.owned = generation ? store_state_e::pending : store_state_e::malformed;
-          result.owned_generation = generation.value_or(0);
+          const auto summary = summarize_owned(storage.owned.bytes);
+          result.owned = summary ? store_state_e::pending : store_state_e::malformed;
+          if (summary) {
+            result.owned_generation = summary->generation;
+            if (owned_deployment) {
+              *owned_deployment = summary->deployment;
+            }
+          }
         } catch (const std::exception &) {
           result.owned = store_state_e::malformed;
         }
@@ -316,7 +345,122 @@ namespace platf::source_startup {
       }
       return result;
     }
+
+    std::string deployment_name(const recovery_storage::installation_t &installation) {
+      // The manifest stores the native Windows GUID bytes. Journal text uses the lowercase
+      // hyphenated GUID in Windows field order, independent of the manifest byte representation.
+      const auto guid = std::bit_cast<GUID>(installation.deployment_id);
+      return std::format("{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+    }
+
   }  // namespace
+
+  template<class Recheck>
+  runtime_status_e coordinator_t::inspect_runtime(
+    const std::expected<std::optional<recovery_storage::provisioned_leaf_t>, recovery_storage::error_e> &layout,
+    const std::filesystem::path &ordinary_state,
+    Recheck recheck
+  ) {
+    using enum runtime_status_e;
+    if (layout && !*layout) {
+      return legacy_runtime;
+    }
+
+    const auto gate = display_device::ordinary_startup_exclusion_t::acquire();
+    if (!gate || !layout) {
+      return installation_unverified;
+    }
+    const auto &installed = **layout;
+    const auto storage = read_storage({installed.journal_path, ordinary_state}, &installed.journal_id);
+    const auto confirmed = recheck();
+    if (!confirmed || confirmed->installation != installed.installation || confirmed->journal_path != installed.journal_path || confirmed->journal_id != installed.journal_id) {
+      return installation_unverified;
+    }
+
+    std::string deployment;
+    const auto current = classify(storage, &deployment);
+    if (current.owned == store_state_e::pending) {
+      if (installed.installation.mode == recovery_storage::mode_e::native_only) {
+        return unexpected_owned_journal;
+      }
+      if (deployment != deployment_name(installed.installation)) {
+        return foreign_journal;
+      }
+    }
+
+    switch (current.disposition) {
+      case disposition_e::ordinary_clear:
+        return custody_required;
+      case disposition_e::ordinary_recovery:
+        return ordinary_recovery_pending;
+      case disposition_e::owned_requires_authority:
+        return owned_recovery_pending;
+      case disposition_e::conflicting_recovery:
+        return conflicting_recovery;
+      default:
+        return invalid_recovery;
+    }
+  }
+
+  runtime_status_e coordinator_t::initialize_runtime(const std::filesystem::path &ordinary_state) {
+    std::call_once(runtime_inspection, [&] {
+      auto status = runtime_status_e::installation_unverified;
+      try {
+        status = inspect_runtime(recovery_storage::inspect_machine_startup_storage(), ordinary_state, recovery_storage::inspect_machine_provisioned_leaf);
+      } catch (const std::exception &) {
+        std::ignore = display_device::ordinary_startup_exclusion_t::acquire();
+      }
+      published_runtime = status;
+    });
+    return runtime_status();
+  }
+
+  runtime_status_e runtime_status() {
+    return published_runtime.load();
+  }
+
+  std::string_view status_name(runtime_status_e status) {
+    switch (status) {
+      case runtime_status_e::legacy_runtime:
+        return "legacy_runtime";
+      case runtime_status_e::installation_unverified:
+        return "installation_unverified";
+      case runtime_status_e::custody_required:
+        return "custody_required";
+      case runtime_status_e::ordinary_recovery_pending:
+        return "ordinary_recovery_pending";
+      case runtime_status_e::owned_recovery_pending:
+        return "owned_recovery_pending";
+      case runtime_status_e::foreign_journal:
+        return "foreign_journal";
+      case runtime_status_e::unexpected_owned_journal:
+        return "unexpected_owned_journal";
+      case runtime_status_e::conflicting_recovery:
+        return "conflicting_recovery";
+      case runtime_status_e::invalid_recovery:
+        return "invalid_recovery";
+      default:
+        return "uninspected";
+    }
+  }
+
+  bool runtime_blocked() {
+    return runtime_status() != runtime_status_e::legacy_runtime;
+  }
+
+#ifdef SUNSHINE_TESTS
+  runtime_status_e test_exchange_runtime_status(runtime_status_e status) {
+    return published_runtime.exchange(status);
+  }
+
+  runtime_status_e coordinator_t::test_inspect_runtime(
+    const std::expected<std::optional<recovery_storage::provisioned_leaf_t>, recovery_storage::error_e> &layout,
+    const std::filesystem::path &ordinary_state,
+    const std::function<std::expected<recovery_storage::provisioned_leaf_t, recovery_storage::error_e>()> &recheck
+  ) {
+    return inspect_runtime(layout, ordinary_state, recheck);
+  }
+#endif
 
   /** @brief Exact startup obligation retained independently of coordinator and owner lifetimes. */
   struct recovery_proof_t {

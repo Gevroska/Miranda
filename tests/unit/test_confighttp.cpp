@@ -41,6 +41,10 @@
 #include <src/rtsp.h>
 #include <src/utility.h>
 
+#ifdef _WIN32
+  #include <src/platform/windows/source_startup.h>
+#endif
+
 #ifdef SUNSHINE_BUILD_PORTAL
   #include <src/platform/linux/misc.h>
 #endif
@@ -368,6 +372,9 @@ protected:
     server->resource["^/permissions-test$"]["POST"] = confighttp::requestPermission;
     server->resource["^/pairing-test$"]["DELETE"] = confighttp::cancelPairing;
     server->resource["^/pairing-test$"]["GET"] = confighttp::getPendingPairings;
+#ifdef _WIN32
+    server->resource["^/api/display-recovery-status$"]["GET"] = confighttp::getDisplayRecoveryStatus;
+#endif
     server->resource["^/pairing-test$"]["POST"] = confighttp::savePin;
     server->resource["^/portal-token-reset-test$"]["POST"] = confighttp::resetPortalToken;
     server->default_resource["GET"] = confighttp::getFallbackPage;
@@ -1047,6 +1054,26 @@ TEST_F(ConfigHttpTest, AuthenticateAcceptsValidCredentials) {
   const std::string body = response->content.string();
   ASSERT_EQ(body, "authenticated");
 }
+
+#ifdef _WIN32
+TEST_F(ConfigHttpTest, DisplayRecoveryStatusKeepsAuthenticatedAdministrationAvailable) {
+  using namespace platf::source_startup;
+  const auto previous = test_exchange_runtime_status(runtime_status_e::foreign_journal);
+  const auto restore = util::fail_guard([&] {
+    test_exchange_runtime_status(previous);
+  });
+  const auto unauthorized = client->request("GET", "/api/display-recovery-status");
+  EXPECT_EQ(unauthorized->status_code, "401 Unauthorized");
+  EXPECT_FALSE(unauthorized->content.string().contains("foreign_journal"));
+
+  SimpleWeb::CaseInsensitiveMultimap headers {{"Authorization", create_auth_header("testuser", "testpass")}};
+  const auto response = client->request("GET", "/api/display-recovery-status", "", headers);
+  ASSERT_EQ(response->status_code, "200 OK");
+  assert_uncached(response);
+  const auto body = nlohmann::json::parse(response->content.string());
+  EXPECT_EQ(body, (nlohmann::json {{"status", true}, {"state", "foreign_journal"}, {"launch_allowed", false}}));
+}
+#endif
 
 // Test: confighttp::authenticate() rejects invalid password
 TEST_F(ConfigHttpTest, AuthenticateRejectsInvalidPassword) {

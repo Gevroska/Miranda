@@ -48,6 +48,7 @@ namespace platf::recovery_storage {
     using known_path_t = util::safe_ptr<void, &CoTaskMemFree>;
     template<class T>
     using result_t = std::expected<T, error_e>;
+    using startup_layout_t = result_t<std::optional<provisioned_leaf_t>>;
     using provision_t = std::expected<provision_result_t, provision_error_e>;
 
     constexpr wchar_t machine_key[] = L"\\REGISTRY\\MACHINE";
@@ -702,6 +703,17 @@ namespace platf::recovery_storage {
       return file_handle_t {raw};
     }
 
+    result_t<bool> product_directory_absent(const directory_t &program_data) {
+      const auto entry = open_relative_file(program_data.handle.get(), product_name, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT);
+      if (entry) {
+        return false;
+      }
+      if (entry.error() != ERROR_FILE_NOT_FOUND) {
+        return std::unexpected(error_e::unreadable);
+      }
+      return true;
+    }
+
     result_t<directory_t> create_product_directory(const directory_t &parent, const wchar_t *child, PSECURITY_DESCRIPTOR descriptor, PSID fixture_sid) {
       auto created = open_relative_file(parent.handle.get(), child, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL, FILE_CREATE, FILE_DIRECTORY_FILE | FILE_WRITE_THROUGH, descriptor);
       if (!created) {
@@ -887,7 +899,49 @@ namespace platf::recovery_storage {
     }
     return observation_t {std::make_unique<state_t>(std::move(*first))};
   }
+
 };  // namespace platf::recovery_storage
+
+namespace {
+  startup_layout_t startup_layout(const inputs_t &inputs) {
+    auto installation = inspector_t::inspect_leaf(inputs);
+    if (installation) {
+      return std::optional {std::move(*installation)};
+    }
+    if (installation.error() != error_e::no_install_record) {
+      return std::unexpected(installation.error());
+    }
+
+    const auto owner = fixture_owner(inputs);
+    const auto program_data = program_data_path(inputs);
+    if (!owner || !program_data) {
+      return std::unexpected(!owner ? owner.error() : program_data.error());
+    }
+    const auto retained = open_directories(inputs, *program_data, owner->get(), true);
+    if (!retained) {
+      return std::unexpected(retained.error());
+    }
+    const auto absent = product_directory_absent(retained->back());
+    if (!absent || !*absent) {
+      return std::unexpected(absent ? error_e::incomplete : absent.error());
+    }
+
+    const auto fresh = open_directories(inputs, *program_data, owner->get(), true);
+    if (!fresh || !directory_chains_match(*retained, *fresh, owner->get())) {
+      return std::unexpected(error_e::changed);
+    }
+    const auto still_absent = product_directory_absent(fresh->back());
+    if (!still_absent || !*still_absent) {
+      return std::unexpected(error_e::changed);
+    }
+    // Recheck the registry last because the create-only provisioner reserves it before writing storage.
+    const auto registry = open_registry(inputs, owner->get());
+    if (registry || registry.error() != error_e::no_install_record) {
+      return std::unexpected(error_e::changed);
+    }
+    return std::nullopt;
+  }
+}  // namespace
 
 observation_t::observation_t(std::unique_ptr<state_t> state):
     state_ {std::move(state)} {}
@@ -917,6 +971,10 @@ std::expected<observation_t, error_e> inspect_machine_storage() {
 
 std::expected<provisioned_leaf_t, error_e> inspect_machine_provisioned_leaf() {
   return inspector_t::inspect_leaf({});
+}
+
+std::expected<std::optional<provisioned_leaf_t>, error_e> inspect_machine_startup_storage() {
+  return startup_layout({});
 }
 
 namespace {
@@ -960,8 +1018,8 @@ namespace {
       return std::unexpected(failure::unavailable);
     }
 
-    const auto product_on_disk = open_relative_file(directories->back().handle.get(), product_name, FILE_READ_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT);
-    if (product_on_disk || product_on_disk.error() != ERROR_FILE_NOT_FOUND) {
+    const auto absent = product_directory_absent(directories->back());
+    if (!absent || !*absent) {
       return std::unexpected(failure::existing_unverified);
     }
 
@@ -1049,6 +1107,10 @@ std::expected<observation_t, error_e> test::inspect(const roots_t &roots, const 
 
 std::expected<provisioned_leaf_t, error_e> test::inspect_provisioned_leaf(const roots_t &roots, const std::function<void()> &between_scans) {
   return inspector_t::inspect_leaf({roots}, between_scans);
+}
+
+std::expected<std::optional<provisioned_leaf_t>, error_e> test::inspect_startup_storage(const roots_t &roots) {
+  return startup_layout({roots});
 }
 
 std::expected<provision_result_t, provision_error_e> test::provision(const roots_t &roots, mode_e mode, const provision_hooks_t &hooks) {

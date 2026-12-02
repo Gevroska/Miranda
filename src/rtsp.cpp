@@ -42,6 +42,7 @@ extern "C" {
 
 #ifdef _WIN32
   #include "platform/windows/source_backend.h"
+  #include "platform/windows/source_startup.h"
 #endif
 
 namespace asio = boost::asio;
@@ -52,6 +53,14 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace rtsp_stream {
+  static bool startup_blocks_admission() {
+#ifdef _WIN32
+    return platf::source_startup::runtime_blocked();
+#else
+    return false;
+#endif
+  }
+
   thread_local bool process_worker_context = false;  ///< The process lane never waits for this owner's executor.
 
   /** @brief Keep exceptions in user-supplied completion handlers off the owner executor. */
@@ -1674,6 +1683,10 @@ namespace rtsp_stream {
 
     /** @brief Post a host request only to a live owner without waiting for any operation. */
     void dispatch_host_launch(std::string file, std::string uuid, std::function<void(host_launch_result_e)> complete) {
+      if (startup_blocks_admission()) {
+        answer_host_launch(complete, host_launch_result_e::display_unavailable);
+        return;
+      }
       std::unique_lock lock {lifecycle_mutex};
       if (!running || stopping) {
         lock.unlock();
@@ -2154,7 +2167,7 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     bool session_raise(std::shared_ptr<launch_session_t> launch_session) {
-      if (stopping || host_launch || (recovery && recovery->adopted) || launch_event.view(0s) || !authorized(*launch_session, false)) {
+      if (startup_blocks_admission() || stopping || host_launch || (recovery && recovery->adopted) || launch_event.view(0s) || !authorized(*launch_session, false)) {
         return false;
       }
       tokens.emplace_back(launch_session);
@@ -2212,7 +2225,7 @@ namespace rtsp_stream {
      * @return Whether this is its first currently authorized ANNOUNCE.
      */
     bool claim(launch_session_t &session) {
-      if ((recovery && recovery->adopted) || session.admitted || !authorized(session)) {
+      if (startup_blocks_admission() || (recovery && recovery->adopted) || session.admitted || !authorized(session)) {
         return false;
       }
       session.admitted = true;
@@ -2496,6 +2509,11 @@ namespace rtsp_stream {
       stopping = false;
       stopped = false;
       shutdown_done = {};
+    }
+
+    /** @brief Keep the owner available for administration without a media listener. */
+    auto owner_work_guard() {
+      return asio::make_work_guard(io_context);
     }
 
 #ifdef SUNSHINE_TESTS
@@ -3594,13 +3612,14 @@ namespace rtsp_stream {
     server.map("PLAY"sv, &cmd_play);
 
     boost::system::error_code ec;
-    if (server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
+    if (!startup_blocks_admission() && server.bind(net::af_from_enum_string(config::sunshine.address_family), net::map_port(rtsp_stream::RTSP_SETUP_PORT), ec)) {
       BOOST_LOG(fatal) << "Couldn't bind RTSP server to port ["sv << net::map_port(rtsp_stream::RTSP_SETUP_PORT) << "], " << ec.message();
       shutdown_event->raise(true);
 
       return;
     }
 
+    const auto owner_work = server.owner_work_guard();
     server.begin();
     std::jthread rtsp_thread {[] {
       platf::set_thread_name("rtsp::handler");

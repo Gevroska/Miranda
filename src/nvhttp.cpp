@@ -51,6 +51,7 @@
 
 #ifdef _WIN32
   #include "platform/windows/source_backend.h"
+  #include "platform/windows/source_startup.h"
 #endif
 
 using namespace std::literals;
@@ -2588,6 +2589,12 @@ namespace nvhttp {
           return;
         }
 
+#ifdef _WIN32
+        if (platf::source_startup::runtime_blocked()) {
+          BOOST_LOG(warning) << "GameStream listener unavailable while display recovery is holding admission.";
+          return;
+        }
+#endif
         BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
         shutdown_event->raise(true);
         return;
