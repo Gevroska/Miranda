@@ -43,6 +43,25 @@ namespace {
     EXPECT_EQ(paths.working_directory, LR"(\\server\share\)");
   }
 
+  TEST(ServiceLaunchPaths, RetainsExtendedUncShareRootSyntax) {
+    const std::wstring image = LR"(\\?\UNC\server\share\tools\sunshinesvc.exe)";
+    launch_paths_t paths;
+    ASSERT_EQ(resolve_launch_paths(image, paths), ERROR_SUCCESS);
+    EXPECT_EQ(paths.service_image, image);
+    EXPECT_EQ(paths.application, LR"(\\?\UNC\server\share\sunshine.exe)");
+    EXPECT_EQ(paths.working_directory, LR"(\\?\UNC\server\share\)");
+  }
+
+  TEST(ServiceLaunchPaths, RejectsUncShareNamedToolsAsPackageDirectory) {
+    launch_paths_t paths;
+    EXPECT_EQ(resolve_launch_paths(LR"(\\server\tools\sunshinesvc.exe)", paths), ERROR_BAD_PATHNAME);
+    EXPECT_EQ(resolve_launch_paths(LR"(\\?\UNC\server\tools\sunshinesvc.exe)", paths), ERROR_BAD_PATHNAME);
+    EXPECT_EQ(resolve_launch_paths(LR"(\\?\unc\server\tools\sunshinesvc.exe)", paths), ERROR_BAD_PATHNAME);
+    EXPECT_TRUE(paths.service_image.empty());
+    EXPECT_TRUE(paths.application.empty());
+    EXPECT_TRUE(paths.working_directory.empty());
+  }
+
   TEST(ServiceLaunchPaths, RejectsRelativeOrMisplacedServiceImages) {
     launch_paths_t paths;
     EXPECT_EQ(resolve_launch_paths(LR"(tools\sunshinesvc.exe)", paths), ERROR_BAD_PATHNAME);

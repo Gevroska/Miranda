@@ -44,6 +44,21 @@ namespace sunshinesvc {
       return ERROR_BAD_PATHNAME;
     }
 
+    constexpr std::wstring_view extended_prefix = LR"(\\?\)";
+    constexpr std::wstring_view extended_unc_component = LR"(UNC\)";
+    constexpr auto extended_unc_prefix_size = extended_prefix.size() + extended_unc_component.size();
+    const bool extended = image.starts_with(extended_prefix) || image.starts_with(LR"(\\.\)");
+    const bool extended_unc = extended && image.size() >= extended_unc_prefix_size &&
+                              CompareStringOrdinal(image.data() + extended_prefix.size(), extended_unc_component.size(), extended_unc_component.data(), extended_unc_component.size(), TRUE) == CSTR_EQUAL;
+    if ((!drive_absolute && !extended) || extended_unc) {
+      // The tools directory must follow both the server and share components.
+      const auto server_start = extended_unc ? extended_unc_prefix_size : 2;
+      const auto server_end = image.find_first_of(separators, server_start);
+      if (server_end == std::wstring_view::npos || server_end == server_start || server_end + 1 >= root_separator || separators.contains(image[server_end + 1])) {
+        return ERROR_BAD_PATHNAME;
+      }
+    }
+
     constexpr std::wstring_view tools_directory = L"tools";
     const auto directory = image.substr(root_separator + 1, service_separator - root_separator - 1);
     if (directory.size() != tools_directory.size() || CompareStringOrdinal(directory.data(), tools_directory.size(), tools_directory.data(), tools_directory.size(), TRUE) != CSTR_EQUAL) {
