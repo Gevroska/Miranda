@@ -4,12 +4,6 @@
  */
 #pragma once
 
-#ifdef SUNSHINE_TESTS
-  #include <string_view>
-  #include <utility>
-  #include <vector>
-#endif
-
 // lib includes
 #include <miniupnpc/miniupnpc.h>
 
@@ -20,12 +14,6 @@
  * @brief UPnP port mapping.
  */
 namespace upnp {
-  /** @brief Router operations available to this startup. */
-  enum class exposure_e {
-    normal,  ///< Inherited streaming and opt-in Web administration mappings.
-    administration_only  ///< Finite IPv4 mapping for explicitly WAN-enabled Web administration.
-  };
-
   constexpr auto INET6_ADDRESS_STRLEN = 46;  ///< Protocol or platform constant for inet6 address strlen.
   constexpr auto IPv4 = 0;  ///< I pv4.
   constexpr auto IPv6 = 1;  ///< I pv6.
@@ -86,25 +74,8 @@ namespace upnp {
 
   /**
    * @brief Start UPnP port mapping and return its shutdown guard.
-   * @param exposure Router operations permitted by startup.
+   *
    * @return Start status.
    */
-  [[nodiscard]] std::unique_ptr<platf::deinit_t> start(exposure_e exposure = exposure_e::normal);
-
-#ifdef SUNSHINE_TESTS
-  namespace test {
-    /** @brief Router operations selected before any discovery, with unmapped port offsets. */
-    struct plan_t {
-      std::vector<std::pair<int, std::string_view>> ipv4_ports;  ///< Port and protocol pairs.
-      bool ipv6_pinholes;  ///< Whether the worker can open or refresh IPv6 entries.
-      bool cleanup_deletes;  ///< Whether worker shutdown can delete mappings.
-    };
-
-    /** @brief Inspect the production router selection policy without network access. */
-    plan_t plan(exposure_e exposure, bool upnp_enabled, bool wan_administration);
-
-    /** @brief Check the quarantine IPv4 write decision for a router lookup. */
-    bool may_write_administration_lease(int lookup_status, bool previously_added_on_gateway, bool exact_entry_match);
-  }  // namespace test
-#endif
+  [[nodiscard]] std::unique_ptr<platf::deinit_t> start();
 }  // namespace upnp

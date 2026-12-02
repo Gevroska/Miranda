@@ -501,16 +501,16 @@ int main(int argc, char *argv[]) {
 
   std::unique_ptr<platf::deinit_t> mDNS;
   std::future<void> sync_mDNS;
+  std::unique_ptr<platf::deinit_t> upnp_unmap;
+  std::future<void> sync_upnp;
   if (display_runtime_available) {
     sync_mDNS = std::async(std::launch::async, [&mDNS]() {
       mDNS = platf::publish::start();
     });
+    sync_upnp = std::async(std::launch::async, [&upnp_unmap]() {
+      upnp_unmap = upnp::start();
+    });
   }
-
-  std::unique_ptr<platf::deinit_t> upnp_unmap;
-  auto sync_upnp = std::async(std::launch::async, [&upnp_unmap, display_runtime_available]() {
-    upnp_unmap = upnp::start(display_runtime_available ? upnp::exposure_e::normal : upnp::exposure_e::administration_only);
-  });
 
   // FIXME: Temporary workaround: Simple-Web_server needs to be updated or replaced
   if (shutdown_event->peek()) {
