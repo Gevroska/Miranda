@@ -6,6 +6,7 @@
 
 // standard includes
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,40 @@ namespace platf::nonary {
    * @return Input report with the driver ABI version and supported button bits.
    */
   lvg::input_state_request xbox_series_report(std::uint32_t index, const gamepad_state_t &state);
+
+  /** @brief Bound retries while the driver removes the old child after host resume. */
+  class removal_recovery_t {
+  public:
+    using clock_t = std::chrono::steady_clock;
+
+    /** @brief Record loss of the virtual child while retaining its authorized owner. */
+    void child_removed() noexcept {
+      _pending = true;
+    }
+
+    /**
+     * @brief Restore a removed child when another attempt is due.
+     * @param now Current monotonic time.
+     * @param recreate Recreate the exact owned slot and return true on success.
+     * @return True when the caller can submit input or poll feedback.
+     */
+    template<class Recreate>
+    bool ready(clock_t::time_point now, Recreate recreate) {
+      if (!_pending) {
+        return true;
+      }
+      if (now < _retry_at) {
+        return false;
+      }
+      _pending = !recreate();
+      _retry_at = _pending ? now + std::chrono::milliseconds {100} : clock_t::time_point {};
+      return !_pending;
+    }
+
+  private:
+    bool _pending = false;  ///< The original child is absent.
+    clock_t::time_point _retry_at {};  ///< Earliest next retry while PnP removes the old child.
+  };
 
   /** @brief Own the exact driver connection and feedback destination for each controller. */
   class gamepads_t {
@@ -52,9 +87,13 @@ namespace platf::nonary {
 
   private:
     struct slot_t {
+      /** @brief Recreate this slot on the original connection if Windows removed its child. */
+      bool restore_controller(std::uint32_t index);
+
       lvg::client device;  ///< Exclusive client-side ownership handle for this virtual controller.
       std::uint8_t client_index {};  ///< Index understood by the current feedback recipient.
       feedback_queue_t feedback;  ///< Feedback queue for the current client.
+      removal_recovery_t recovery;  ///< Bounded re-creation while the logical controller is retained.
     };
 
     /** @brief Poll active slots until the input context is stopping. */

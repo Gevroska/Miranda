@@ -23,18 +23,22 @@ namespace platf::nonary {
     constexpr auto xbox_buttons = lvg::dpad_up | lvg::dpad_down | lvg::dpad_left | lvg::dpad_right |
                                   lvg::start | lvg::back | lvg::left_stick | lvg::right_stick |
                                   lvg::left_shoulder | lvg::right_shoulder | lvg::home |
-                                  lvg::south | lvg::east | lvg::west | lvg::north |
-                                  lvg::paddle_1 | lvg::paddle_2 | lvg::paddle_3 | lvg::paddle_4 | lvg::misc;
+                                  lvg::south | lvg::east | lvg::west | lvg::north | lvg::touchpad | lvg::misc;
 
-    static_assert(DPAD_UP == lvg::dpad_up && DPAD_DOWN == lvg::dpad_down && DPAD_LEFT == lvg::dpad_left && DPAD_RIGHT == lvg::dpad_right && START == lvg::start && BACK == lvg::back && LEFT_STICK == lvg::left_stick && RIGHT_STICK == lvg::right_stick && LEFT_BUTTON == lvg::left_shoulder && RIGHT_BUTTON == lvg::right_shoulder && HOME == lvg::home && A == lvg::south && B == lvg::east && X == lvg::west && Y == lvg::north && MISC_BUTTON == lvg::misc && PADDLE1 == lvg::paddle_1 && PADDLE2 == lvg::paddle_2 && PADDLE3 == lvg::paddle_3 && PADDLE4 == lvg::paddle_4);
+    static_assert(DPAD_UP == lvg::dpad_up && DPAD_DOWN == lvg::dpad_down && DPAD_LEFT == lvg::dpad_left && DPAD_RIGHT == lvg::dpad_right && START == lvg::start && BACK == lvg::back && LEFT_STICK == lvg::left_stick && RIGHT_STICK == lvg::right_stick && LEFT_BUTTON == lvg::left_shoulder && RIGHT_BUTTON == lvg::right_shoulder && HOME == lvg::home && A == lvg::south && B == lvg::east && X == lvg::west && Y == lvg::north && TOUCHPAD_BUTTON == lvg::touchpad && MISC_BUTTON == lvg::misc);
 
     bool valid_slot(int nr) {
       return nr >= 0 && static_cast<std::uint32_t>(nr) < lvg::k_max_controllers;
     }
 
-    bool xbox_series_available(lvg::client &device) {
-      return device.connect() == ERROR_SUCCESS && (device.available_profiles() & xbox_series) &&
-             (device.available_features() & lvg::feature_input_state);
+    DWORD open_xbox_series_backend(lvg::client &device) {
+      const auto status = device.connect();
+      if (status != ERROR_SUCCESS) {
+        return status;
+      }
+      return (device.available_profiles() & xbox_series) && (device.available_features() & lvg::feature_input_state) ?
+               ERROR_SUCCESS :
+               ERROR_NOT_SUPPORTED;
     }
   }  // namespace
 
@@ -55,7 +59,14 @@ namespace platf::nonary {
 
   bool gamepads_t::supports_xbox_series() {
     lvg::client device;
-    return xbox_series_available(device);
+    return open_xbox_series_backend(device) == ERROR_SUCCESS;
+  }
+
+  bool gamepads_t::slot_t::restore_controller(std::uint32_t index) {
+    return recovery.ready(removal_recovery_t::clock_t::now(), [&] {
+      // Re-create in place to retain the driver's reservation while the old child is removed.
+      return device.create_controller(index, lvg::profile::xbox_series) == ERROR_SUCCESS;
+    });
   }
 
   bool gamepads_t::allocate(const gamepad_id_t &id, feedback_queue_t feedback) {
@@ -71,7 +82,12 @@ namespace platf::nonary {
 
     auto slot = std::make_unique<slot_t>();
     const auto index = static_cast<std::uint32_t>(id.globalIndex);
-    if (!xbox_series_available(slot->device) || index >= slot->device.maximum_controllers()) {
+    const auto status = open_xbox_series_backend(slot->device);
+    if (status != ERROR_SUCCESS) {
+      BOOST_LOG(warning) << "Nonary Xbox Series backend is unavailable: "sv << status;
+      return false;
+    }
+    if (index >= slot->device.maximum_controllers()) {
       return false;
     }
 
@@ -102,9 +118,15 @@ namespace platf::nonary {
     if (!slot) {
       return false;
     }
-    if (slot->device.available_features() & lvg::feature_feedback) {
+    if (slot->client_index == id.clientRelativeIndex && slot->feedback == feedback) {
+      return true;
+    }
+    const auto index = static_cast<std::uint32_t>(id.globalIndex);
+    if (slot->restore_controller(index) && (slot->device.available_features() & lvg::feature_feedback)) {
       lvg::feedback_event prior {};
-      static_cast<void>(slot->device.poll_feedback(static_cast<std::uint32_t>(id.globalIndex), &prior));
+      if (slot->device.poll_feedback(index, &prior) == ERROR_DEVICE_REMOVED) {
+        slot->recovery.child_removed();
+      }
     }
     slot->client_index = id.clientRelativeIndex;
     slot->feedback = std::move(feedback);
@@ -135,8 +157,10 @@ namespace platf::nonary {
     if (!slot) {
       return false;
     }
-    const auto report = xbox_series_report(static_cast<std::uint32_t>(nr), state);
-    static_cast<void>(slot->device.submit_input_state(report));
+    const auto index = static_cast<std::uint32_t>(nr);
+    if (slot->restore_controller(index) && slot->device.submit_input_state(xbox_series_report(index, state)) == ERROR_DEVICE_REMOVED) {
+      slot->recovery.child_removed();
+    }
     return true;
   }
 
@@ -150,11 +174,15 @@ namespace platf::nonary {
     }) && !stop.stop_requested()) {
       for (std::uint32_t index = 0; index < _slots.size(); ++index) {
         const auto &slot = _slots[index];
-        if (!has_feedback_destination(slot)) {
+        if (!has_feedback_destination(slot) || !slot->restore_controller(index)) {
           continue;
         }
         lvg::feedback_event event {};
-        if (slot->device.poll_feedback(index, &event) != ERROR_SUCCESS) {
+        const auto result = slot->device.poll_feedback(index, &event);
+        if (result == ERROR_DEVICE_REMOVED) {
+          slot->recovery.child_removed();
+        }
+        if (result != ERROR_SUCCESS) {
           continue;
         }
         if (event.type == lvg::feedback_type::xbox_rumble && event.payload_size == sizeof(lvg::xbox_rumble_feedback)) {

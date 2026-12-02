@@ -310,7 +310,7 @@
     "gamepad_desc": "Choose which type of gamepad to emulate on the host",
     "gamepad_driver": "Gamepad Backend",
     "gamepad_driver_all": "All Available Drivers",
-    "gamepad_driver_desc": "Choose which Windows gamepad backend Sunshine may use. All Available Drivers prefers Virtual HID Broker when licensed and falls back to ViGEmBus. Virtual HID Broker is an optional paid upgrade. ViGEmBus supports only Xbox 360 and DualShock 4, has limited features, and has reached end of life. None disables gamepads and broker notices without affecting keyboard or mouse input.",
+    "gamepad_driver_desc": "Choose the Windows gamepad backend. Install the Nonary driver to use Xbox Series emulation. All Available Drivers prefers Virtual HID Broker when licensed and falls back to ViGEmBus. Virtual HID Broker is an optional paid upgrade. ViGEmBus supports Xbox 360 and DualShock 4. None disables gamepads and broker notices.",
     "gamepad_driver_macos_desc": "Choose Virtual HID Broker for virtual gamepads on macOS, or None to disable gamepads and broker notices. Keyboard and mouse input are unaffected.",
     "gamepad_driver_none": "None (disable gamepads)",
     "gamepad_driver_select": "Choose a backend...",
