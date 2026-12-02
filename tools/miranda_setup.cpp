@@ -1,22 +1,32 @@
 /**
  * @file tools/miranda_setup.cpp
- * @brief Installer preview command for explicitly selected predecessor files.
+ * @brief Preview and publish an explicitly selected migration.
  */
 
 // standard includes
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 // lib includes
 #include <nlohmann/json.hpp>
+
+// platform includes
+// clang-format off
+#include <Windows.h>
+#include <bcrypt.h>
+// clang-format on
 
 // local includes
 #include "src/migration.h"
@@ -29,6 +39,9 @@ namespace {
     ready = 0,
     invalid_arguments = 2,
     source_rejected = 3,
+    candidate_changed = 4,
+    destination_rejected = 5,
+    publication_failed = 6,
     internal_error = 70,
   };
 
@@ -36,9 +49,62 @@ namespace {
     std::optional<migration::source_format> format;
     std::optional<fs::path> settings;
     std::optional<fs::path> apps;
+    std::optional<fs::path> destination;
+    std::optional<std::string> approved;
   };
 
-  std::optional<fs::path> source_path(std::wstring_view input) {
+  std::string candidate_sha256(std::string_view settings, std::string_view apps) {
+    struct handles_t {
+      BCRYPT_ALG_HANDLE algorithm = nullptr;
+      BCRYPT_HASH_HANDLE hash = nullptr;
+
+      ~handles_t() {
+        if (hash) {
+          BCryptDestroyHash(hash);
+        }
+        if (algorithm) {
+          BCryptCloseAlgorithmProvider(algorithm, 0);
+        }
+      }
+    } handles;
+
+    if (BCryptOpenAlgorithmProvider(&handles.algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 || BCryptCreateHash(handles.algorithm, &handles.hash, nullptr, 0, nullptr, 0, 0) < 0) {
+      throw std::runtime_error {"Could not initialize migration SHA-256"};
+    }
+
+    const auto append = [&](const void *bytes, std::size_t count) {
+      if (count > (std::numeric_limits<ULONG>::max)() || (count != 0 && BCryptHashData(handles.hash, static_cast<PUCHAR>(const_cast<void *>(bytes)), static_cast<ULONG>(count), 0) < 0)) {
+        throw std::runtime_error {"Could not hash migration data"};
+      }
+    };
+    constexpr std::string_view domain {"Miranda migration candidate v1"};
+    append(domain.data(), domain.size());
+    for (auto document : {settings, apps}) {
+      std::array<std::uint8_t, sizeof(std::uint64_t)> length {};
+      auto remaining = static_cast<std::uint64_t>(document.size());
+      for (auto &byte : length) {
+        byte = static_cast<std::uint8_t>(remaining);
+        remaining >>= 8;
+      }
+      append(length.data(), length.size());
+      append(document.data(), document.size());
+    }
+
+    std::array<UCHAR, 32> digest {};
+    if (BCryptFinishHash(handles.hash, digest.data(), digest.size(), 0) < 0) {
+      throw std::runtime_error {"Could not finalize migration SHA-256"};
+    }
+    constexpr std::string_view hex {"0123456789abcdef"};
+    std::string result;
+    result.reserve(digest.size() * 2);
+    for (auto byte : digest) {
+      result += hex[byte >> 4];
+      result += hex[byte & 0x0F];
+    }
+    return result;
+  }
+
+  std::optional<fs::path> local_path(std::wstring_view input, bool source) {
     constexpr std::size_t max_path_units = 32000;
     constexpr auto letters = std::wstring_view {L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"};
     if (input.size() < 4 || input.size() > max_path_units || letters.find(input[0]) == letters.npos || input[1] != L':' || (input[2] != L'\\' && input[2] != L'/')) {
@@ -57,12 +123,20 @@ namespace {
         return std::nullopt;
       }
     }
-    // Use the extended drive form only after validating the ordinary path grammar.
-    return fs::path {L"\\\\?\\" + native};
+    // Sources use the extended drive form. Staging binds the ordinary destination itself.
+    return fs::path {source ? L"\\\\?\\" + native : std::move(native)};
   }
 
-  std::optional<selection> parse_arguments(int count, wchar_t *arguments[]) {
-    if ((count != 6 && count != 8) || std::wstring_view {arguments[1]} != L"migration-preview") {
+  std::optional<std::string> approved_digest(std::wstring_view value) {
+    constexpr std::wstring_view hex {L"0123456789abcdef"};
+    if (value.size() != 64 || value.find_first_not_of(hex) != value.npos) {
+      return std::nullopt;
+    }
+    return std::string {value.begin(), value.end()};
+  }
+
+  std::optional<selection> parse_arguments(int count, wchar_t *arguments[], bool apply) {
+    if (apply ? count != 12 : ((count != 6 && count != 8) || std::wstring_view {arguments[1]} != L"migration-preview")) {
       return std::nullopt;
     }
     selection result;
@@ -78,20 +152,30 @@ namespace {
           return std::nullopt;
         }
       } else if (option == L"--settings" && !result.settings) {
-        result.settings = source_path(value);
+        result.settings = local_path(value, true);
         if (!result.settings) {
           return std::nullopt;
         }
       } else if (option == L"--apps" && !result.apps) {
-        result.apps = source_path(value);
+        result.apps = local_path(value, true);
         if (!result.apps) {
+          return std::nullopt;
+        }
+      } else if (apply && option == L"--destination" && !result.destination) {
+        result.destination = local_path(value, false);
+        if (!result.destination) {
+          return std::nullopt;
+        }
+      } else if (apply && option == L"--candidate" && !result.approved) {
+        result.approved = approved_digest(value);
+        if (!result.approved) {
           return std::nullopt;
         }
       } else {
         return std::nullopt;
       }
     }
-    if (!result.format || (!result.settings && !result.apps)) {
+    if (!result.format || (apply ? (!result.settings || !result.apps || !result.destination || !result.approved) : (!result.settings && !result.apps))) {
       return std::nullopt;
     }
     return result;
@@ -216,7 +300,7 @@ namespace {
     return {};
   }
 
-  json response(std::string_view status, const selection &inputs) {
+  json response(std::string_view operation, std::string_view status, const selection &inputs) {
     auto selected = json::array();
     if (inputs.settings) {
       selected.push_back("settings");
@@ -228,7 +312,7 @@ namespace {
                                                                                  "partial";
     return {
       {"schema", 1},
-      {"operation", "migration-preview"},
+      {"operation", operation},
       {"status", status},
       {"coverage", coverage},
       {"selected", std::move(selected)},
@@ -274,22 +358,72 @@ namespace {
       return static_cast<int>(exit_code::internal_error);
     }
   }
+
+  std::pair<std::string_view, exit_code> publication_outcome(migration::import_status status) {
+    using enum migration::import_status;
+    switch (status) {
+      case committed:
+        return {"applied", exit_code::ready};
+      case destination_exists:
+        return {"destination_exists", exit_code::destination_rejected};
+      case unsupported_storage:
+        return {"unsupported_storage", exit_code::destination_rejected};
+      case stage_changed:
+        return {"stage_changed", exit_code::publication_failed};
+      case cleanup_failed:
+        return {"reconciliation_required", exit_code::publication_failed};
+      default:
+        return {"publication_failed", exit_code::publication_failed};
+    }
+  }
+
+  int apply_migration(const selection &input, migration::preview_result preview, std::string_view operation) {
+    std::pair<std::string_view, exit_code> outcome {"source_rejected", exit_code::source_rejected};
+    if (preview.ready && preview.settings && preview.applications) {
+      if (candidate_sha256(*preview.settings, *preview.applications) != *input.approved) {
+        outcome = {"candidate_changed", exit_code::candidate_changed};
+      } else {
+        auto stage = migration::stage_import(preview, *input.destination);
+        auto status = stage.status;
+        if (stage.transaction) {
+          status = stage.transaction->commit();
+          if (status != migration::import_status::committed && stage.transaction->abandon() == migration::import_status::cleanup_failed) {
+            status = migration::import_status::cleanup_failed;
+          }
+        }
+        outcome = publication_outcome(status);
+        preview.issues = std::move(stage.issues);
+      }
+    }
+    auto output = response(operation, outcome.first, input);
+    append_diagnostics(output, preview);
+    return write_response(output.dump(), outcome.second);
+  }
 }  // namespace
 
 int wmain(int argc, wchar_t *argv[]) {
+  const bool apply = argc > 1 && std::wstring_view {argv[1]} == L"migration-apply";
+  const std::string_view operation = apply ? "migration-apply" : "migration-preview";
   try {
-    const auto input = parse_arguments(argc, argv);
+    const auto input = parse_arguments(argc, argv, apply);
     if (!input) {
-      return write_response(response("invalid_arguments", {}).dump(), exit_code::invalid_arguments);
+      return write_response(response(operation, "invalid_arguments", {}).dump(), exit_code::invalid_arguments);
     }
-    const auto preview = migration::read_preview(*input->format, input->settings, input->apps);
-    auto output = response(preview.ready ? "preview_ready" : "source_rejected", *input);
+    auto preview = migration::read_preview(*input->format, input->settings, input->apps);
+    if (apply) {
+      return apply_migration(*input, std::move(preview), operation);
+    }
+    auto output = response(operation, preview.ready ? "preview_ready" : "source_rejected", *input);
     append_diagnostics(output, preview);
+    if (preview.ready && preview.settings && preview.applications) {
+      output["candidate_sha256"] = candidate_sha256(*preview.settings, *preview.applications);
+    }
     return write_response(output.dump(), preview.ready ? exit_code::ready : exit_code::source_rejected);
   } catch (const std::exception &) {
     // Keep exception text out of redirected installer diagnostics.
     return write_response(
-      R"({"schema":1,"operation":"migration-preview","status":"internal_error","coverage":"none","selected":[],"diagnostics":[],"diagnostics_truncated":false})",
+      apply ? R"({"schema":1,"operation":"migration-apply","status":"internal_error","coverage":"none","selected":[],"diagnostics":[],"diagnostics_truncated":false})" :
+              R"({"schema":1,"operation":"migration-preview","status":"internal_error","coverage":"none","selected":[],"diagnostics":[],"diagnostics_truncated":false})",
       exit_code::internal_error
     );
   }

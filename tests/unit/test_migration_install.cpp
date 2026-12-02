@@ -44,6 +44,59 @@ namespace {
     ASSERT_TRUE(output);
   }
 
+  DWORD delete_access_error(const fs::path &path) {
+    const auto handle = CreateFileW(path.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      return GetLastError();
+    }
+    CloseHandle(handle);
+    return ERROR_SUCCESS;
+  }
+
+  class scoped_subst_drive {
+    std::wstring device;
+    std::wstring target;
+
+  public:
+    explicit scoped_subst_drive(const fs::path &root):
+        target {L"\\??\\" + root.native()} {
+      std::ranges::replace(target, L'/', L'\\');
+      const auto drives = GetLogicalDrives();
+      if (!drives) {
+        return;
+      }
+      for (wchar_t letter = L'Z'; letter >= L'D'; --letter) {
+        if (drives & (1UL << (letter - L'A'))) {
+          continue;
+        }
+        std::wstring candidate {letter, L':'};
+        std::array<wchar_t, MAX_PATH> existing {};
+        if (!QueryDosDeviceW(candidate.c_str(), existing.data(), existing.size()) && GetLastError() == ERROR_FILE_NOT_FOUND && DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM, candidate.c_str(), target.c_str())) {
+          device = std::move(candidate);
+          return;
+        }
+      }
+    }
+
+    ~scoped_subst_drive() {
+      if (!device.empty()) {
+        EXPECT_TRUE(DefineDosDeviceW(DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE | DDD_NO_BROADCAST_SYSTEM, device.c_str(), target.c_str()));
+        std::array<wchar_t, MAX_PATH> existing {};
+        const auto mapping = QueryDosDeviceW(device.c_str(), existing.data(), existing.size());
+        const auto error = GetLastError();
+        EXPECT_EQ(mapping, 0);
+        EXPECT_EQ(error, ERROR_FILE_NOT_FOUND);
+      }
+    }
+
+    scoped_subst_drive(const scoped_subst_drive &) = delete;
+    scoped_subst_drive &operator=(const scoped_subst_drive &) = delete;
+
+    fs::path root() const {
+      return device.empty() ? fs::path {} : fs::path {device + L'\\'};
+    }
+  };
+
   bool create_test_junction(const fs::path &alias, const fs::path &target) {
     auto print_name = target.native();
     std::ranges::replace(print_name, L'/', L'\\');
@@ -88,6 +141,7 @@ namespace {
   protected:
     fs::path root;
     fs::path destination;
+    static inline thread_local HANDLE publication_reader = INVALID_HANDLE_VALUE;
 
     void SetUp() override {
       BaseTest::SetUp();
@@ -100,10 +154,20 @@ namespace {
     void TearDown() override {
       migration::test_support::set_apps_write_hook(nullptr);
       migration::test_support::set_import_publish_hook(nullptr);
+      migration::test_support::set_import_published_hook(nullptr);
+      migration::test_support::set_import_withdraw_hook(nullptr);
+      close_publication_reader();
       std::error_code error;
       fs::remove_all(root, error);
       EXPECT_FALSE(error);
       BaseTest::TearDown();
+    }
+
+    void close_publication_reader() {
+      if (publication_reader != INVALID_HANDLE_VALUE) {
+        EXPECT_TRUE(CloseHandle(publication_reader));
+        publication_reader = INVALID_HANDLE_VALUE;
+      }
     }
 
     preview_result candidate() const {
@@ -158,6 +222,7 @@ TEST_F(MigrationInstall, CommitsBothFilesAndPreservesSourceIdentitiesAndOrder) {
 
   EXPECT_EQ(staged.transaction->commit(), import_status::committed);
   EXPECT_EQ(staged.transaction->commit(), import_status::inactive);
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
   EXPECT_EQ(staged.transaction->abandon(), import_status::inactive);
   EXPECT_EQ(read_bytes(destination / "sunshine.conf"), "keyboard = false\n");
   EXPECT_EQ(read_bytes(source_settings), config);
@@ -184,6 +249,182 @@ TEST_F(MigrationInstall, CommitsBothFilesAndPreservesSourceIdentitiesAndOrder) {
   const auto before = catalog;
   EXPECT_NO_THROW(proc::catalog::normalize(catalog, {}));
   EXPECT_EQ(catalog, before);
+}
+
+TEST_F(MigrationInstall, InstallerRollsBackItsExactPublishedImport) {
+  const auto source_settings = root / "source.conf";
+  const auto source_apps = root / "source.json";
+  write_bytes(source_settings, valid_settings);
+  write_bytes(source_apps, valid_apps);
+  const auto reviewed = read_preview(source_format::sunshine, source_settings, source_apps);
+  auto staged = stage_import(reviewed, destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
+  EXPECT_TRUE(fs::exists(destination / "apps.json"));
+  EXPECT_EQ(staged.transaction->abandon(), import_status::inactive);
+  EXPECT_EQ(staged.transaction->commit(), import_status::inactive);
+
+  EXPECT_EQ(staged.transaction->rollback(), import_status::rolled_back);
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
+  EXPECT_FALSE(fs::exists(destination));
+  EXPECT_EQ(count_import_directories(), 0);
+  EXPECT_EQ(read_bytes(source_settings), valid_settings);
+  EXPECT_EQ(read_bytes(source_apps), valid_apps);
+}
+
+TEST_F(MigrationInstall, ReleasingLiveAuthorityPreservesThePublishedImport) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  staged.transaction.reset();
+
+  EXPECT_EQ(stage_import(candidate(), destination).status, import_status::destination_exists);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
+  EXPECT_TRUE(fs::exists(destination / "apps.json"));
+  EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, PublishedImportWithAConflictingReaderRequiresReconciliation) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  test_support::set_import_published_hook([](const fs::path &final) {
+    const auto path = final / "apps.json";
+    publication_reader = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    EXPECT_NE(publication_reader, INVALID_HANDLE_VALUE);
+  });
+
+  EXPECT_EQ(staged.transaction->publish_for_installer(), import_status::published_without_rollback);
+  EXPECT_NE(publication_reader, INVALID_HANDLE_VALUE);
+  close_publication_reader();
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
+  EXPECT_EQ(staged.transaction->abandon(), import_status::inactive);
+  EXPECT_EQ(staged.transaction->publish_for_installer(), import_status::inactive);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
+  EXPECT_EQ(proc::catalog::parse(read_bytes(destination / "apps.json")).at("apps").size(), 0);
+  EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, AncestryGuardsRefuseConcurrentDeleteAccessDuringStagingAndLivePublication) {
+  const auto parent = root / "parent";
+  ASSERT_TRUE(fs::create_directory(parent));
+  const auto final = parent / "config";
+  for (const auto &ancestor : {root, parent}) {
+    ASSERT_EQ(delete_access_error(ancestor), ERROR_SUCCESS);
+  }
+  auto staged = stage_import(candidate(), final);
+  ASSERT_EQ(staged.status, import_status::staged);
+  for (const auto &ancestor : {root, parent}) {
+    EXPECT_EQ(delete_access_error(ancestor), ERROR_SHARING_VIOLATION);
+  }
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  for (const auto &ancestor : {root, parent, final}) {
+    EXPECT_EQ(delete_access_error(ancestor), ERROR_SHARING_VIOLATION);
+  }
+  EXPECT_EQ(staged.transaction->rollback(), import_status::rolled_back);
+  for (const auto &ancestor : {root, parent}) {
+    EXPECT_EQ(delete_access_error(ancestor), ERROR_SUCCESS);
+  }
+}
+
+TEST_F(MigrationInstall, WithdrawalRefusesAnOccupiedStagingNameAndPreservesBothDirectories) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  const auto sibling = staging_path();
+  ASSERT_FALSE(sibling.empty());
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  ASSERT_TRUE(fs::create_directory(sibling));
+  write_bytes(sibling / "foreign.txt", "foreign sibling");
+
+  EXPECT_EQ(staged.transaction->rollback(), import_status::withdrawal_failed);
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
+  EXPECT_TRUE(fs::exists(destination / "apps.json"));
+  EXPECT_EQ(read_bytes(sibling / "foreign.txt"), "foreign sibling");
+}
+
+TEST_F(MigrationInstall, RollbackPreservesEditedImportsAndConsumesAuthority) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  write_bytes(destination / "sunshine.conf", "user settings");
+
+  EXPECT_EQ(staged.transaction->rollback(), import_status::rollback_changed);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), "user settings");
+  EXPECT_TRUE(fs::exists(destination / "apps.json"));
+  write_bytes(destination / "sunshine.conf", valid_settings);
+  EXPECT_EQ(staged.transaction->rollback(), import_status::inactive);
+  EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, RollbackPreservesAReplacementWithTheSameBytes) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  const auto settings = destination / "sunshine.conf";
+  fs::rename(settings, root / "original.conf");
+  write_bytes(settings, valid_settings);
+
+  EXPECT_EQ(staged.transaction->rollback(), import_status::rollback_changed);
+  EXPECT_EQ(read_bytes(settings), valid_settings);
+  EXPECT_EQ(read_bytes(root / "original.conf"), valid_settings);
+  EXPECT_TRUE(fs::exists(destination / "apps.json"));
+}
+
+TEST_F(MigrationInstall, RollbackPreservesUnexpectedEntriesAndAlternateDataStreams) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  write_bytes(destination / "extra.txt", "extra");
+  EXPECT_EQ(staged.transaction->rollback(), import_status::rollback_changed);
+  EXPECT_EQ(read_bytes(destination / "extra.txt"), "extra");
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), valid_settings);
+
+  const auto other = root / "other-config";
+  auto second = stage_import(candidate(), other);
+  ASSERT_EQ(second.status, import_status::staged);
+  ASSERT_EQ(second.transaction->publish_for_installer(), import_status::committed);
+  const auto stream = other / "apps.json:extra";
+  write_bytes(stream, "alternate data");
+  EXPECT_EQ(second.transaction->rollback(), import_status::rollback_changed);
+  EXPECT_EQ(read_bytes(stream), "alternate data");
+  EXPECT_EQ(read_bytes(other / "sunshine.conf"), valid_settings);
+}
+
+TEST_F(MigrationInstall, DivergenceAfterWithdrawalRestoresTheWholeImportWithoutCleanup) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  test_support::set_import_withdraw_hook([](const fs::path &final, const fs::path &withdrawn) {
+    EXPECT_FALSE(fs::exists(final));
+    write_bytes(withdrawn / "sunshine.conf", "changed during withdrawal");
+    write_bytes(withdrawn / "extra.txt", "extra");
+  });
+
+  EXPECT_EQ(staged.transaction->rollback(), import_status::rollback_changed);
+  EXPECT_EQ(read_bytes(destination / "sunshine.conf"), "changed during withdrawal");
+  EXPECT_EQ(read_bytes(destination / "extra.txt"), "extra");
+  EXPECT_TRUE(fs::exists(destination / "apps.json"));
+  EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, DivergentWithdrawalWithAReplacementDestinationRequiresReconciliation) {
+  auto staged = stage_import(candidate(), destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  const auto sibling = staging_path();
+  ASSERT_FALSE(sibling.empty());
+  ASSERT_EQ(staged.transaction->publish_for_installer(), import_status::committed);
+  test_support::set_import_withdraw_hook([](const fs::path &final, const fs::path &withdrawn) {
+    write_bytes(withdrawn / "extra.txt", "preserve");
+    write_bytes(final, "replacement");
+  });
+
+  EXPECT_EQ(staged.transaction->rollback(), import_status::reconciliation_required);
+  EXPECT_EQ(read_bytes(destination), "replacement");
+  EXPECT_EQ(read_bytes(sibling / "sunshine.conf"), valid_settings);
+  EXPECT_TRUE(fs::exists(sibling / "apps.json"));
+  EXPECT_EQ(read_bytes(sibling / "extra.txt"), "preserve");
 }
 
 TEST_F(MigrationInstall, CommitsACanonicalCatalogLargerThanTheSourceIngressLimit) {
@@ -339,5 +580,37 @@ TEST_F(MigrationInstall, RefusesReparseAncestorsAndExistingReparseDestinations) 
   EXPECT_TRUE(fs::is_empty(ordinary));
   EXPECT_TRUE(RemoveDirectoryW(alias.c_str()));
   EXPECT_EQ(count_import_directories(), 0);
+}
+
+TEST_F(MigrationInstall, RejectsADriveAliasThatWouldSkipVolumeAncestry) {
+  const scoped_subst_drive alias {root};
+  const auto drive_root = alias.root();
+  if (drive_root.empty()) {
+    GTEST_SKIP() << "The fixture could not create an unused DOS drive alias";
+  }
+  ASSERT_EQ(GetDriveTypeW(drive_root.c_str()), DRIVE_FIXED);
+  const auto directory_info = [](const fs::path &directory) {
+    BY_HANDLE_FILE_INFORMATION info {};
+    constexpr auto access = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+    constexpr auto flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    const auto handle = CreateFileW(directory.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, flags, nullptr);
+    EXPECT_NE(handle, INVALID_HANDLE_VALUE);
+    if (handle != INVALID_HANDLE_VALUE) {
+      EXPECT_TRUE(GetFileInformationByHandle(handle, &info));
+      EXPECT_TRUE(CloseHandle(handle));
+    }
+    return info;
+  };
+  const auto aliased = directory_info(L"\\\\?\\" + drive_root.native());
+  const auto actual = directory_info(root);
+  EXPECT_EQ(aliased.dwVolumeSerialNumber, actual.dwVolumeSerialNumber);
+  EXPECT_EQ(aliased.nFileIndexHigh, actual.nFileIndexHigh);
+  EXPECT_EQ(aliased.nFileIndexLow, actual.nFileIndexLow);
+
+  EXPECT_EQ(stage_import(candidate(), drive_root / "config").status, import_status::unsupported_storage);
+  EXPECT_TRUE(fs::is_empty(root));
+  auto direct = stage_import(candidate(), destination);
+  ASSERT_EQ(direct.status, import_status::staged);
+  EXPECT_EQ(direct.transaction->abandon(), import_status::abandoned);
 }
 #endif
