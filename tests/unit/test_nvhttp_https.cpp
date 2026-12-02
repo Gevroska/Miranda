@@ -1077,20 +1077,26 @@ namespace {
     EXPECT_EQ(write_attempts, 0U);
   }
 
-  TEST_F(ClipboardHttpsTest, ClipboardRejectsTransferCodingAndMissingOrRepeatedLengths) {
-    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_write));
+  TEST_F(ClipboardHttpsTest, ClipboardRejectsUnsupportedAndAmbiguousRequestFraming) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
     start_viewer_a();
     start_clipboard();
     for (const auto framing : {
            "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
            "\r\n",
-           "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"
+           "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+           "Content-Length: 3bytes\r\n\r\nabc",
+           "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n"
          }) {
       const auto a = connect_client(&credentials_a);
       send(*a, std::string {"POST "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nConnection: close\r\n").append(framing), 1);
       EXPECT_TRUE(read_response(*a, "400 Bad Request").empty());
     }
+    const auto get_with_body = connect_client(&credentials_a);
+    send(*get_with_body, std::string {"GET "}.append(path).append(" HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"), 1);
+    EXPECT_TRUE(read_response(*get_with_body, "400 Bad Request").empty());
     EXPECT_EQ(write_attempts, 0U);
+    EXPECT_EQ(reads, 0U);
 
     const auto other = connect_client(&credentials_a);
     send(*other, "GET /identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", 1);
