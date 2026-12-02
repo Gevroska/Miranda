@@ -40,6 +40,7 @@ namespace migration {
     predecessor_fps,
     predecessor_dimensions,
     asset_path_omitted,
+    candidate_size_limit,
   };
 
   /**
@@ -67,6 +68,7 @@ namespace migration {
   /**
    * @brief Convert the supplied source bytes without resolving paths, running commands or applying settings.
    * @details An absent document is skipped. A blocking failure withholds both candidate documents.
+   * Each source document is limited to 4 MiB and each converted candidate to 16 MiB.
    * Existing valid app identities are retained; missing identities are allocated by the destination catalog.
    */
   preview_result preview(source_format format, std::optional<std::string_view> settings, std::optional<std::string_view> applications);
@@ -81,6 +83,11 @@ namespace migration {
     const std::optional<std::filesystem::path> &settings,
     const std::optional<std::filesystem::path> &applications
   );
+
+  namespace detail {
+    /** @brief Revalidate serialized candidates against the same conversion and candidate size bound. */
+    preview_result revalidate_preview(std::string_view settings, std::string_view applications);
+  }  // namespace detail
 
   enum class import_status {
     staged,
@@ -101,7 +108,8 @@ namespace migration {
   /**
    * @brief Own a staged two-file import until its directory is published or abandoned.
    * @details The installer owns the trusted parent throughout this object's lifetime. Operations
-   * on one instance require caller serialization. After interruption an uncommitted sibling is inert.
+   * on one instance require caller serialization. Also serialize trusted staging maintenance and
+   * orphan cleanup with publication. After interruption an uncommitted sibling is inert.
    */
   class staged_import {
     struct storage;

@@ -186,6 +186,31 @@ TEST_F(MigrationInstall, CommitsBothFilesAndPreservesSourceIdentitiesAndOrder) {
   EXPECT_EQ(catalog, before);
 }
 
+TEST_F(MigrationInstall, CommitsACanonicalCatalogLargerThanTheSourceIngressLimit) {
+  constexpr auto source_limit = 4 * 1024 * 1024;
+  constexpr auto suffix = R"json("}]})json"sv;
+  std::string apps = R"json({"env":{},"apps":[{"name":"Example","cmd":")json";
+  const auto command_size = source_limit - 1 - apps.size() - suffix.size();
+  apps.append(command_size, 'a');
+  apps += suffix;
+  const auto source_settings = root / "source.conf";
+  const auto source_apps = root / "source.json";
+  write_bytes(source_settings, valid_settings);
+  write_bytes(source_apps, apps);
+
+  const auto reviewed = read_preview(source_format::sunshine, source_settings, source_apps);
+  ASSERT_TRUE(reviewed.ready);
+  ASSERT_TRUE(reviewed.applications);
+  ASSERT_GT(reviewed.applications->size(), source_limit);
+  EXPECT_FALSE(preview(source_format::sunshine, valid_settings, *reviewed.applications).ready);
+  auto staged = stage_import(reviewed, destination);
+  ASSERT_EQ(staged.status, import_status::staged);
+  EXPECT_EQ(staged.transaction->commit(), import_status::committed);
+  const auto catalog = proc::catalog::parse(read_bytes(destination / "apps.json"));
+  EXPECT_EQ(catalog.at("apps").at(0).at("cmd").get_ref<const std::string &>().size(), command_size);
+  EXPECT_EQ(read_bytes(source_apps), apps);
+}
+
 TEST_F(MigrationInstall, RejectsExistingAndRacingDestinationsWithoutOverwriting) {
   write_bytes(destination, "existing file");
   EXPECT_EQ(stage_import(candidate(), destination).status, import_status::destination_exists);
@@ -291,6 +316,12 @@ TEST_F(MigrationInstall, RejectsCorruptMissingAndModifiedReviewDataBeforeWriting
   modified = candidate();
   modified.applications = R"json({"env":{},"apps":[],"miranda-app-identity":{"version":1,"allocated-ids":{}}})json";
   EXPECT_EQ(stage_import(modified, destination).status, import_status::invalid_preview);
+  modified = candidate();
+  modified.applications->resize(16 * 1024 * 1024 + 1, ' ');
+  const auto too_large = stage_import(modified, destination);
+  EXPECT_EQ(too_large.status, import_status::invalid_preview);
+  ASSERT_EQ(too_large.issues.size(), 1);
+  EXPECT_EQ(too_large.issues.front(), (issue {document::applications, issue_code::candidate_size_limit, std::nullopt, ""}));
   EXPECT_EQ(stage_import(candidate(), root / ".." / "config").status, import_status::unsupported_storage);
   EXPECT_FALSE(fs::exists(destination));
   EXPECT_EQ(count_import_directories(), 0);

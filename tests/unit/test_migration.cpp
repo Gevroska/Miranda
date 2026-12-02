@@ -394,3 +394,14 @@ TEST(MigrationPreview, DistinguishesAbsentEmptyAndOversizedInputs) {
   EXPECT_FALSE(too_large.ready);
   EXPECT_TRUE(has_issue(too_large, document::settings, issue_code::size_limit));
 }
+
+TEST(MigrationPreview, WithholdsBothCandidatesWhenSerializationExceedsTheCandidateLimit) {
+  std::string settings = R"conf(global_prep_cmd = [{"do":")conf";
+  settings.append(3 * 1024 * 1024, ']');
+  settings += R"conf("}])conf";
+  const auto result = preview(source_format::sunshine, settings, R"json({"env":{},"apps":[]})json"sv);
+  EXPECT_FALSE(result.ready);
+  EXPECT_FALSE(result.settings);
+  EXPECT_FALSE(result.applications);
+  EXPECT_TRUE(has_issue(result, document::settings, issue_code::candidate_size_limit, std::nullopt));
+}

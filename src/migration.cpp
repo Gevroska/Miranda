@@ -24,7 +24,8 @@ namespace migration {
     using namespace std::literals;
     using proc::catalog::json;
 
-    constexpr std::size_t max_document_bytes = 4 * 1024 * 1024;
+    constexpr std::size_t max_source_bytes = 4 * 1024 * 1024;
+    constexpr std::size_t max_candidate_bytes = 16 * 1024 * 1024;
 
     struct report_context {
       std::vector<issue> &issues;
@@ -727,7 +728,7 @@ namespace migration {
       std::array<char, 8192> buffer;
       while (input.read(buffer.data(), buffer.size()) || input.gcount()) {
         bytes.append(buffer.data(), input.gcount());
-        if (bytes.size() > max_document_bytes) {
+        if (bytes.size() > max_source_bytes) {
           report.add(issue_code::size_limit);
           return std::nullopt;
         }
@@ -738,41 +739,54 @@ namespace migration {
       }
       return bytes;
     }
+
+    preview_result make_preview(source_format format, std::optional<std::string_view> settings, std::optional<std::string_view> applications, bool canonical_input) {
+      preview_result result;
+      if (!settings && !applications) {
+        report_context {result.issues, document::input}.add(issue_code::missing_input);
+        return result;
+      }
+      const bool apollo = format == source_format::apollo;
+      bool scaled_apps = false;
+      const auto convert = [&](const auto bytes, auto &output, document source, auto converter) {
+        if (!bytes) {
+          return;
+        }
+        const report_context report {result.issues, source};
+        const auto input_limit = canonical_input ? max_candidate_bytes : max_source_bytes;
+        if (bytes->size() > input_limit) {
+          report.add(canonical_input ? issue_code::candidate_size_limit : issue_code::size_limit);
+        } else if (bytes->find('\0') != bytes->npos) {
+          report.add(issue_code::malformed_document);
+        } else {
+          output = converter(without_bom(*bytes), report);
+          if (output && output->size() > max_candidate_bytes) {
+            report.add(issue_code::candidate_size_limit);
+            output.reset();
+          }
+        }
+      };
+      convert(applications, result.applications, document::applications, [&](auto bytes, auto report) {
+        return convert_catalog(bytes, apollo, report, scaled_apps);
+      });
+      convert(settings, result.settings, document::settings, [&](auto bytes, auto report) {
+        return convert_settings(bytes, {apollo, scaled_apps}, report);
+      });
+      result.ready = (!settings || result.settings.has_value()) && (!applications || result.applications.has_value());
+      if (!result.ready) {
+        result.settings.reset();
+        result.applications.reset();
+      }
+      return result;
+    }
   }  // namespace
 
   preview_result preview(source_format format, std::optional<std::string_view> settings, std::optional<std::string_view> applications) {
-    preview_result result;
-    if (!settings && !applications) {
-      report_context {result.issues, document::input}.add(issue_code::missing_input);
-      return result;
-    }
-    const bool apollo = format == source_format::apollo;
-    bool scaled_apps = false;
-    const auto convert = [&](const auto bytes, auto &output, document source, auto converter) {
-      if (!bytes) {
-        return;
-      }
-      const report_context report {result.issues, source};
-      if (bytes->size() > max_document_bytes) {
-        report.add(issue_code::size_limit);
-      } else if (bytes->find('\0') != bytes->npos) {
-        report.add(issue_code::malformed_document);
-      } else {
-        output = converter(without_bom(*bytes), report);
-      }
-    };
-    convert(applications, result.applications, document::applications, [&](auto bytes, auto report) {
-      return convert_catalog(bytes, apollo, report, scaled_apps);
-    });
-    convert(settings, result.settings, document::settings, [&](auto bytes, auto report) {
-      return convert_settings(bytes, {apollo, scaled_apps}, report);
-    });
-    result.ready = (!settings || result.settings.has_value()) && (!applications || result.applications.has_value());
-    if (!result.ready) {
-      result.settings.reset();
-      result.applications.reset();
-    }
-    return result;
+    return make_preview(format, settings, applications, false);
+  }
+
+  preview_result detail::revalidate_preview(std::string_view settings, std::string_view applications) {
+    return make_preview(source_format::sunshine, settings, applications, true);
   }
 
   preview_result read_preview(

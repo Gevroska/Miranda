@@ -422,8 +422,9 @@ namespace migration {
     try {
       // The public review result contains editable strings. Accept only the exact
       // canonical settings and catalog form produced by the allowlisted converter.
-      const auto checked = preview(source_format::sunshine, *source.settings, *source.applications);
+      const auto checked = detail::revalidate_preview(*source.settings, *source.applications);
       if (!checked.ready || checked.settings != source.settings || checked.applications != source.applications) {
+        result.issues.insert(result.issues.end(), checked.issues.begin(), checked.issues.end());
         return result;
       }
       stage.settings_bytes = *source.settings;
