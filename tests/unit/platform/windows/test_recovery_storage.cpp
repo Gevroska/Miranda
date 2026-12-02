@@ -9,8 +9,10 @@
   // standard includes
   #include <algorithm>
   #include <array>
+  #include <cstddef>
   #include <filesystem>
   #include <fstream>
+  #include <future>
   #include <iterator>
   #include <memory>
   #include <string>
@@ -22,6 +24,7 @@
   // clang-format off
   #include <WinSock2.h>
   #include <Windows.h>
+  #include <WinIoCtl.h>
   #include <aclapi.h>
   #include <objbase.h>
   #include <sddl.h>
@@ -139,6 +142,38 @@ namespace {
     return native_handle_t {handle == INVALID_HANDLE_VALUE ? nullptr : handle};
   }
 
+  bool set_fixture_junction(const fs::path &path, const fs::path &target) {
+    // A junction within the private NTFS fixture exercises reparse handling without symlink privileges.
+    struct {
+      DWORD tag {IO_REPARSE_TAG_MOUNT_POINT};
+      WORD data_length {};
+      WORD reserved {};
+      WORD substitute_offset {};
+      WORD substitute_length {};
+      WORD print_offset {};
+      WORD print_length {};
+      std::array<wchar_t, 2 * MAX_PATH + 6> names {};
+    } data;
+
+    const auto &print = target.native();
+    const auto substitute = L"\\??\\" + print;
+    const auto characters = substitute.size() + print.size() + 2;
+    if (characters > data.names.size()) {
+      return false;
+    }
+    data.substitute_length = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.print_offset = data.substitute_length + sizeof(wchar_t);
+    data.print_length = static_cast<WORD>(print.size() * sizeof(wchar_t));
+    std::ranges::copy(substitute, data.names.begin());
+    std::ranges::copy(print, data.names.begin() + substitute.size() + 1);
+    constexpr auto header_size = offsetof(decltype(data), substitute_offset);
+    const auto bytes = offsetof(decltype(data), names) + characters * sizeof(wchar_t);
+    data.data_length = static_cast<WORD>(bytes - header_size);
+    const auto handle = open_existing(path, GENERIC_WRITE);
+    DWORD returned {};
+    return handle && DeviceIoControl(handle.get(), FSCTL_SET_REPARSE_POINT, &data, static_cast<DWORD>(bytes), nullptr, 0, &returned, nullptr);
+  }
+
   std::string read_file(const fs::path &path) {
     std::ifstream input {path, std::ios::binary};
     return {std::istreambuf_iterator<char> {input}, {}};
@@ -146,6 +181,9 @@ namespace {
 
   class RecoveryStorageTest: public BaseTest {
   protected:
+    explicit RecoveryStorageTest(bool initialize_installed_state = true):
+        initialize_installed_state {initialize_installed_state} {}
+
     void SetUp() override {
       BaseTest::SetUp();
       GUID guid {};
@@ -170,13 +208,17 @@ namespace {
       ASSERT_FALSE(roots.fixture_owner_sid.empty());
       ASSERT_TRUE(create_directory(roots.program_data, directory_sddl()));
       directory_created = true;
-      ASSERT_TRUE(create_directory(product_path(), directory_sddl()));
-      ASSERT_TRUE(create_directory(recovery_path(), directory_sddl()));
 
       anchor = create_key(HKEY_CURRENT_USER, roots.registry_anchor.c_str(), registry_sddl());
       ASSERT_TRUE(anchor);
       software = create_key(anchor.get(), L"SOFTWARE", registry_sddl());
       ASSERT_TRUE(software);
+      if (!initialize_installed_state) {
+        return;
+      }
+
+      ASSERT_TRUE(create_directory(product_path(), directory_sddl()));
+      ASSERT_TRUE(create_directory(recovery_path(), directory_sddl()));
       product = create_key(software.get(), L"Miranda", registry_sddl());
       ASSERT_TRUE(product);
       recovery = create_key(product.get(), L"DisplayRecovery", registry_sddl());
@@ -277,7 +319,145 @@ namespace {
     test::roots_t roots;
     registry_handle_t anchor, software, product, recovery;
     bool directory_created {};
+
+  private:
+    bool initialize_installed_state;
   };
+
+  class RecoveryProvisionTest: public RecoveryStorageTest {
+  protected:
+    RecoveryProvisionTest():
+        RecoveryStorageTest {false} {}
+
+    void refuses_provision(provision_error_e error) const {
+      const auto provisioned = test::provision(roots, mode_e::recovery_managed);
+      ASSERT_FALSE(provisioned);
+      EXPECT_EQ(provisioned.error(), error);
+    }
+  };
+
+  TEST_F(RecoveryProvisionTest, PublishesExactManifestAndEmptyLeafThroughRealReader) {
+    refuses(error_e::no_install_record);
+    const auto invalid = test::provision(roots, static_cast<mode_e>(0));
+    ASSERT_FALSE(invalid);
+    EXPECT_EQ(invalid.error(), provision_error_e::invalid_mode);
+    refuses(error_e::no_install_record);
+    EXPECT_FALSE(fs::exists(product_path()));
+
+    const auto provisioned = test::provision(roots, mode_e::recovery_managed);
+    ASSERT_TRUE(provisioned) << static_cast<int>(provisioned.error());
+    EXPECT_EQ(provisioned->disposition, provision_disposition_e::created);
+    EXPECT_EQ(provisioned->leaf.journal_path, journal_path());
+    EXPECT_EQ(provisioned->leaf.installation.mode, mode_e::recovery_managed);
+    EXPECT_NE(provisioned->leaf.installation.deployment_id, (std::array<std::uint8_t, 16> {}));
+    EXPECT_EQ(fs::file_size(journal_path()), 0u);
+    EXPECT_EQ(std::distance(fs::directory_iterator {recovery_path()}, fs::directory_iterator {}), 1);
+    const auto journal = open_existing(journal_path());
+    ASSERT_TRUE(journal);
+    EXPECT_EQ(provisioned->leaf.journal_id, file_id(journal.get()));
+
+    const auto observed = test::inspect(roots);
+    ASSERT_TRUE(observed) << static_cast<int>(observed.error());
+    const auto [key, directory] = observed->test_handles();
+    EXPECT_EQ(observed->installation(), provisioned->leaf.installation);
+    EXPECT_EQ(provisioned->leaf.installation.directory, file_id(directory));
+    auto expected = manifest(mode_e::recovery_managed);
+    std::ranges::copy(provisioned->leaf.installation.deployment_id, expected.begin() + 24);
+    std::array<BYTE, 64> bytes {};
+    DWORD length = bytes.size();
+    DWORD type {};
+    ASSERT_EQ(RegQueryValueExW(key, L"Manifest", nullptr, &type, bytes.data(), &length), ERROR_SUCCESS);
+    EXPECT_EQ(type, REG_BINARY);
+    EXPECT_EQ(length, expected.size());
+    EXPECT_EQ(bytes, expected);
+
+    const auto leaf = test::inspect_provisioned_leaf(roots);
+    ASSERT_TRUE(leaf) << static_cast<int>(leaf.error());
+    EXPECT_EQ(leaf->installation, provisioned->leaf.installation);
+    EXPECT_EQ(leaf->journal_id, provisioned->leaf.journal_id);
+  }
+
+  TEST_F(RecoveryProvisionTest, RefusesAnExistingProductDirectoryWithoutCreatingTheRegistryKey) {
+    ASSERT_TRUE(create_directory(product_path(), directory_sddl()));
+    const auto foreign = product_path() / L"foreign.state";
+    ASSERT_TRUE(create_file(foreign, directory_sddl(), "existing data"));
+    const auto root = open_existing(product_path());
+    ASSERT_TRUE(root);
+    const auto original_id = file_id(root.get());
+    refuses_provision(provision_error_e::existing_unverified);
+    refuses(error_e::no_install_record);
+    EXPECT_FALSE(fs::exists(recovery_path()));
+    EXPECT_EQ(read_file(foreign), "existing data");
+    const auto reopened = open_existing(product_path());
+    ASSERT_TRUE(reopened);
+    EXPECT_EQ(file_id(reopened.get()), original_id);
+  }
+
+  TEST_F(RecoveryProvisionTest, RefusesAProductPathReparsePointWithoutTouchingTheTarget) {
+    const auto target = roots.program_data / L"ExpectedUnchanged";
+    ASSERT_TRUE(create_directory(target, directory_sddl()));
+    const auto foreign = target / L"foreign.state";
+    ASSERT_TRUE(create_file(foreign, directory_sddl(), "existing data"));
+    ASSERT_TRUE(create_directory(product_path(), directory_sddl()));
+    ASSERT_TRUE(set_fixture_junction(product_path(), target)) << GetLastError();
+    EXPECT_EQ(read_file(product_path() / L"foreign.state"), "existing data");
+
+    refuses_provision(provision_error_e::existing_unverified);
+    refuses(error_e::no_install_record);
+    EXPECT_FALSE(fs::exists(target / L"DisplayRecovery"));
+    EXPECT_EQ(read_file(foreign), "existing data");
+    ASSERT_TRUE(RemoveDirectoryW(product_path().c_str()));
+  }
+
+  TEST_F(RecoveryProvisionTest, ACompetingCallerCannotPublishWhileTheReservationIsHeld) {
+    bool observed_reservation = false;
+    const auto first = test::provision(roots, mode_e::native_only, {.after_reservation = [&] {
+                                         observed_reservation = true;
+                                         const auto competitor = std::async(std::launch::async, [&] {
+                                                                   return test::provision(roots, mode_e::recovery_managed);
+                                                                 }).get();
+                                         ASSERT_FALSE(competitor);
+                                         EXPECT_EQ(competitor.error(), provision_error_e::existing_unverified);
+                                         refuses_leaf(error_e::incomplete);
+                                         EXPECT_FALSE(fs::exists(product_path()));
+                                       }});
+    ASSERT_TRUE(first) << static_cast<int>(first.error());
+    EXPECT_TRUE(observed_reservation);
+    EXPECT_EQ(first->disposition, provision_disposition_e::created);
+    EXPECT_EQ(first->leaf.installation.mode, mode_e::native_only);
+    const auto later = test::provision(roots, mode_e::recovery_managed);
+    ASSERT_TRUE(later) << static_cast<int>(later.error());
+    EXPECT_EQ(later->disposition, provision_disposition_e::already_provisioned);
+    EXPECT_EQ(later->leaf.installation, first->leaf.installation);
+  }
+
+  TEST_F(RecoveryProvisionTest, AFailureAfterReservationPreservesForeignDataAndRefusesRetry) {
+    const auto first = test::provision(roots, mode_e::native_only, {.after_reservation = [&] {
+                                         ASSERT_TRUE(create_file(product_path(), directory_sddl(), "arrived after preflight"));
+                                       }});
+    ASSERT_FALSE(first);
+    EXPECT_EQ(first.error(), provision_error_e::incomplete);
+    EXPECT_EQ(read_file(product_path()), "arrived after preflight");
+    refuses_leaf(error_e::incomplete);
+    refuses_provision(provision_error_e::existing_unverified);
+    EXPECT_EQ(read_file(product_path()), "arrived after preflight");
+    refuses_leaf(error_e::incomplete);
+  }
+
+  TEST_F(RecoveryProvisionTest, StagedJournalWithTransactionResidueIsNotPublished) {
+    const auto residue = recovery_path() / L"owned.state.backup-private";
+    const auto provisioned = test::provision(roots, mode_e::recovery_managed, {.before_publication_checks = [&] {
+                                               EXPECT_EQ(fs::file_size(journal_path()), 0u);
+                                               refuses_leaf(error_e::incomplete);
+                                               ASSERT_TRUE(create_file(residue, directory_sddl(), "retained state"));
+                                             }});
+    ASSERT_FALSE(provisioned);
+    EXPECT_EQ(provisioned.error(), provision_error_e::incomplete);
+    EXPECT_EQ(fs::file_size(journal_path()), 0u);
+    EXPECT_EQ(read_file(residue), "retained state");
+    refuses_leaf(error_e::incomplete);
+    refuses_provision(provision_error_e::existing_unverified);
+  }
 
   TEST_F(RecoveryStorageTest, DeclaredModesHaveActualHeldHandlesAndStableRecheck) {
     for (const auto mode : {mode_e::native_only, mode_e::recovery_managed}) {
@@ -649,12 +829,20 @@ namespace {
     EXPECT_TRUE(observed->recheck());
     EXPECT_TRUE(test::inspect_provisioned_leaf(roots));
     check_unchanged(input);
+    const auto existing = test::provision(roots, mode_e::native_only);
+    ASSERT_TRUE(existing) << static_cast<int>(existing.error());
+    EXPECT_EQ(existing->disposition, provision_disposition_e::already_provisioned);
+    EXPECT_EQ(existing->leaf.installation.mode, mode_e::recovery_managed);
+    check_unchanged(input);
 
     auto unsupported = input;
     unsupported[18] = 2;
     ASSERT_EQ(write_manifest(unsupported), ERROR_SUCCESS);
     refuses(error_e::unsafe);
     refuses_leaf(error_e::unsafe);
+    const auto refused = test::provision(roots, mode_e::native_only);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error(), provision_error_e::existing_unverified);
     check_unchanged(unsupported);
   }
 }  // namespace

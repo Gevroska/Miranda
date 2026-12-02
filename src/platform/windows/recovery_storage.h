@@ -1,6 +1,6 @@
 /**
  * @file src/platform/windows/recovery_storage.h
- * @brief Read-only observation of the machine recovery installation and its bound storage.
+ * @brief Observe and provision the machine recovery installation and its bound storage.
  */
 #pragma once
 
@@ -63,6 +63,27 @@ namespace platf::recovery_storage {
     file_id_t journal_id;  ///< Identity of the existing leaf during this observation.
   };
 
+  /** @brief Successful outcomes of a provisioning request. */
+  enum class provision_disposition_e {
+    created,  ///< This call created and published a new installation.
+    already_provisioned  ///< A checked installation already existed and was observed read-only.
+  };
+
+  /** @brief Reasons a provisioning request could not return a checked installation. */
+  enum class provision_error_e {
+    invalid_mode,  ///< The requested mode is outside the manifest format.
+    existing_unverified,  ///< A fixed name is occupied or the prior recovery state cannot be established.
+    unavailable,  ///< A required trusted origin or platform facility was unavailable before reservation.
+    incomplete,  ///< Provisioning owns the reservation but stopped before publishing a manifest.
+    publication_uncertain  ///< Publication was attempted and its result or durability could not be verified.
+  };
+
+  /** @brief A checked installation resulting from a provisioning request. */
+  struct provision_result_t {
+    provision_disposition_e disposition;  ///< Whether this call created the installation.
+    provisioned_leaf_t leaf;  ///< Observed installation and journal, including the actual deployment mode.
+  };
+
   /**
    * @brief Move-only evidence from checked registry and directory handles.
    * @details The journal path is derived from the checked directory. The observation does not
@@ -112,6 +133,14 @@ namespace platf::recovery_storage {
    */
   std::expected<provisioned_leaf_t, error_e> inspect_machine_provisioned_leaf();
 
+  /**
+   * @brief Provision a fresh fixed machine installation or observe an existing one.
+   * @details Requires installer access to the verified machine origins. The zero-length journal
+   * and its directory are checked before the manifest is written. Prior or partial storage is
+   * preserved. On uncertain publication, inspect the machine before deciding how to proceed.
+   */
+  std::expected<provision_result_t, provision_error_e> provision_machine_storage(mode_e mode);
+
 #ifdef SUNSHINE_TESTS
   namespace test {
     /** @brief Substitute private fixture roots and, when required, the fixture owner's SID. */
@@ -126,6 +155,15 @@ namespace platf::recovery_storage {
 
     /** @brief Inspect the provisioned leaf on private roots with an optional between-scan race hook. */
     std::expected<provisioned_leaf_t, error_e> inspect_provisioned_leaf(const roots_t &roots, const std::function<void()> &between_scans = {});
+
+    /** @brief Checkpoints for testing concurrent fixture changes during provisioning. */
+    struct provision_hooks_t {
+      std::function<void()> after_reservation;  ///< A persistent product key is reserved, before directory creation.
+      std::function<void()> before_publication_checks;  ///< The journal is created, before final identity and idle-state checks.
+    };
+
+    /** @brief Provision from private origins with optional fixture checkpoints. */
+    std::expected<provision_result_t, provision_error_e> provision(const roots_t &roots, mode_e mode, const provision_hooks_t &hooks = {});
   }  // namespace test
 #endif
 }  // namespace platf::recovery_storage
