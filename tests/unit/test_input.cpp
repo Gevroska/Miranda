@@ -9,6 +9,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -934,6 +935,46 @@ TEST_F(InputGamepadSessionTest, ConcurrentConnectionsNeverShareAnAttachedControl
   input::terminate_gamepads(identity);
   EXPECT_EQ(input::testing::gamepad_id(b, 0), -1);
   EXPECT_EQ(input::testing::gamepad_id(resumed, 0), -1);
+}
+
+TEST_F(InputGamepadSessionTest, VideoCleanupPreservesIndependentControllers) {
+  const std::string identity = "same paired device";
+  auto viewer = input::alloc(std::make_shared<safe::mail_raw_t>(), identity, permissions::controller);
+  auto remote = input::alloc(std::make_shared<safe::mail_raw_t>(), identity, permissions::controller, true);
+  const auto viewer_pad = input::testing::alloc_gamepad(viewer, 0, {});
+  const auto remote_pad = input::testing::alloc_gamepad(remote, 0, {});
+  ASSERT_GE(viewer_pad, 0);
+  ASSERT_GE(remote_pad, 0);
+  EXPECT_NE(viewer_pad, remote_pad);
+
+  input::terminate_video_gamepads();
+  EXPECT_EQ(input::testing::gamepad_id(viewer, 0), -1);
+  EXPECT_EQ(input::testing::gamepad_id(remote, 0), remote_pad);
+  input::close(remote);
+  input::reset(remote);
+  EXPECT_EQ(input::testing::gamepad_id(remote, 0), -1);
+  auto resumed = input::alloc(std::make_shared<safe::mail_raw_t>(), identity, permissions::controller);
+  EXPECT_EQ(input::testing::gamepad_id(resumed, 0), -1);
+}
+
+TEST_F(InputGamepadSessionTest, ExpiredContextDropsQueuedAndNewInputBeforeCleanup) {
+  input::testing::set_input_task_sink([](auto) {
+  });
+  std::atomic_bool viewing {true};
+  auto remote = input::alloc(std::make_shared<safe::mail_raw_t>(), "contextual", permissions::mouse, true, [&]() {
+    return viewing.load();
+  });
+  const auto relative = []() {
+    return make_input_packet(MOUSE_MOVE_REL_MAGIC_GEN5, sizeof(NV_REL_MOUSE_MOVE_PACKET) - sizeof(std::uint32_t), sizeof(NV_REL_MOUSE_MOVE_PACKET));
+  };
+  input::passthrough(remote, relative());
+  EXPECT_EQ(input::testing::queued_input_packet_count(remote), 1U);
+  viewing.store(false);
+  input::passthrough(remote, relative());
+  EXPECT_EQ(input::testing::queued_input_packet_count(remote), 1U);
+  input::testing::process_queued_messages(remote);
+  EXPECT_EQ(input::testing::queued_input_packet_count(remote), 0U);
+  input::reset(remote);
 }
 
 TEST_F(InputGamepadSessionTest, DelayedControllerBackCannotTouchARegrantedOrResumedControllerSet) {

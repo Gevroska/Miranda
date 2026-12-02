@@ -6,6 +6,7 @@
 
 // standard includes
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <optional>
 #include <utility>
@@ -26,6 +27,34 @@ namespace stream {
   constexpr auto AUDIO_STREAM_PORT = 11;  ///< GameStream base-port offset used for the audio UDP stream.
 
   struct session_t;
+
+  /** @brief One uninterrupted lifetime of authorized video connections, independent of source ownership. */
+  class viewing_context_t {
+  public:
+    /** @brief Reserve another viewer if this context has never lost its last member. */
+    bool add_viewer() {
+      auto count = viewers_.load();
+      while (count != 0) {
+        if (viewers_.compare_exchange_weak(count, count + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /** @brief Leave once when the viewer stops or a published start fails. */
+    void remove_viewer() {
+      viewers_.fetch_sub(1);
+    }
+
+    /** @brief Whether at least one original or joining viewer still belongs to this context. */
+    bool alive() const {
+      return viewers_.load() != 0;
+    }
+
+  private:
+    std::atomic_uint viewers_ {1};  ///< Starts with the viewer that created the context.
+  };
 
   /**
    * @brief Stream configuration shared by capture and network senders.
@@ -70,9 +99,10 @@ namespace stream {
      *
      * @param session Active streaming or pairing session for the request.
      * @param addr_string Addr string.
+     * @param viewing_context Current viewing lifetime; updated by a successful video start.
      * @return Start status.
      */
-    int start(session_t &session, const std::string &addr_string);
+    int start(session_t &session, const std::string &addr_string, std::shared_ptr<viewing_context_t> *viewing_context = nullptr);
     /**
      * @brief Stop a streaming session and prevent more packets from being queued.
      *
@@ -105,6 +135,12 @@ namespace stream {
      * @return PEM certificate associated with the session's client.
      */
     const std::string &client_cert(session_t &session);
+    /** @brief Determine whether the immutable connection kind is Input Only. */
+    bool input_only(const session_t &session);
+    /** @brief Check whether an attached controller still has its original viewing context. */
+    bool context_active(const session_t &session);
+    /** @brief Check the current base grant and any exact viewing-context requirement. */
+    bool authorized(const session_t &session, permissions::mask_t grant);
     /** @brief Owner accounting identifier retained independently of the RTSP handshake token. */
     std::uint32_t launch_id(session_t &session);
     /** @brief Immutable managed source binding for later D capture integration; carries no capture pin. */
@@ -123,7 +159,9 @@ namespace stream {
 #ifdef SUNSHINE_TESTS
   namespace test_support {
     /** @brief Create an inert RUNNING stream whose only activity is its production lifecycle. */
-    std::shared_ptr<session_t> make_clipboard_stream(std::string uuid, std::string cert);
+    std::shared_ptr<session_t> make_clipboard_stream(std::string uuid, std::string cert, std::shared_ptr<viewing_context_t> &context);
+    /** @brief Allocate a real Input Only slot without opening network sockets or input backends. */
+    std::shared_ptr<session_t> make_input_only_stream(rtsp_stream::launch_session_t &launch);
     /** @brief Exercise the production control termination decision using the current published observation only. */
     bool control_would_terminate(bool has_session_awaiting_peer);
     /** @brief Exercise the production last-session legacy restoration decision without another process refresh. */

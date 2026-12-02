@@ -879,6 +879,7 @@ namespace proc {
     next->operation_in_progress = published_snapshot()->operation_in_progress;
     next->app_name = _app.name;
     next->apps = std::make_shared<const std::vector<ctx_t>>(_apps);
+    next->input_only_id = _input_only_id;
     next->catalog_path = _catalog_path;
     next->catalog_revision = _catalog_revision;
     publish_snapshot(std::move(next));
@@ -942,7 +943,7 @@ namespace proc {
     const auto display_cleanup = _display_cleanup;
     _managed_source_instance = 0;
     _managed_source_generation = 0;
-    input::terminate_gamepads();
+    input::terminate_video_gamepads();
     std::error_code ec;
     placebo = false;
     terminate_process_group(_process, _process_group, _app.exit_timeout);
@@ -1119,11 +1120,12 @@ namespace proc {
     _apps.swap(apps);
   }
 
-  void proc_t::publish_catalog_revision(std::string &path, std::string &revision, const state_guard_t &guard) noexcept {
+  void proc_t::publish_catalog_revision(std::string &path, std::string &revision, int input_only_id, const state_guard_t &guard) noexcept {
     assert(guard.lifetime == _state_mutex && guard.lock.owns_lock());
     static_assert(noexcept(_catalog_path.swap(path)) && noexcept(_catalog_revision.swap(revision)));
     _catalog_path.swap(path);
     _catalog_revision.swap(revision);
+    _input_only_id = input_only_id;
   }
 
   bool proc_t::catalog_matches(const std::string &path, const std::string &revision) const {
@@ -1555,6 +1557,7 @@ namespace proc {
      */
     catalog::allocation allocation_inputs(const catalog::json &tree, const std::pair<int, std::string> &active) {
       catalog::allocation inputs;
+      inputs.reserve_input_only = true;
       inputs.uuid = []() {
         return uuid_util::uuid_t::generate().string();
       };
@@ -1700,6 +1703,7 @@ namespace proc {
                 observation->app_name = proc.get_last_run_app_name();
                 observation->apps = std::make_shared<const std::vector<ctx_t>>(prepared ? prepared->apps_snapshot() : proc.apps_snapshot());
               }
+              observation->input_only_id = catalog::positive_id(tree["miranda-app-identity"]["input-only-id"]);
               observation->catalog_path = path;
               observation->catalog_revision = revision;
               publication = std::move(observation);
@@ -1724,7 +1728,7 @@ namespace proc {
           } else if (prepared) {
             proc.publish_apps_and_env(*prepared, state);
           }
-          proc.publish_catalog_revision(path, revision, state);
+          proc.publish_catalog_revision(path, revision, publication->input_only_id, state);
           proc.publish_snapshot(std::move(publication));
         }
       } catch (const catalog::error &error) {

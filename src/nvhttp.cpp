@@ -2481,6 +2481,15 @@ namespace nvhttp {
 
       apps.push_back(std::make_pair("App", app));
     }
+    if (observation->input_only_id > 0 && permissions::allows(current->permissions, permissions::view)) {
+      pt::ptree app;
+      app.put("IsHdrSupported", 0);
+      app.put("AppTitle", "Remote Input");
+      app.put("ID", observation->input_only_id);
+      app.put("UUID", proc::catalog::input_only_uuid);
+      app.put("IDX", index);
+      apps.push_back(std::make_pair("App", app));
+    }
   }
 
   /** @brief Decoded Artemis virtual-display intent for a stream request. */
@@ -2537,13 +2546,44 @@ namespace nvhttp {
       tree.put("root.<xmlattr>.status_message", "Missing a required stream parameter");
       return;
     }
+    if (args.count("appid") > 1 || args.count("appuuid") > 1) {
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Repeated application selector");
+      return;
+    }
+    const auto input_only_id = proc::proc.published_snapshot()->input_only_id;
+    bool input_only;
+    try {
+      input_only = proc::catalog::select_input_only(args.contains("appid") ? std::optional {get_arg(args, "appid")} : std::nullopt, args.contains("appuuid") ? std::optional {get_arg(args, "appuuid")} : std::nullopt, input_only_id, resuming);
+    } catch (const proc::catalog::error &error) {
+      tree.put("root.<xmlattr>.status_code", error.status);
+      tree.put("root.<xmlattr>.status_message", error.what());
+      return;
+    }
     const auto display_intent = virtual_display_intent(args);
     std::shared_ptr<rtsp_stream::launch_session_t> session;
     try {
-      session = make_launch_session(host_audio, args, identity);
+      session = make_launch_session(input_only ? false : host_audio, args, identity);
     } catch (const std::exception &) {
       tree.put("root.<xmlattr>.status_code", 400);
       tree.put("root.<xmlattr>.status_message", "Invalid stream parameters");
+      return;
+    }
+    if (input_only) {
+      const auto encryption = net::encryption_mode_for_address(request->remote_endpoint().address());
+      session->appid = input_only_id;
+      session->app_uuid = proc::catalog::input_only_uuid;
+      session->host_audio = false;
+      session->continuous_audio = false;
+      session->surround_params.clear();
+      const auto status = !session->rtsp_cipher && encryption == config::ENCRYPTION_MODE_MANDATORY ? 403 : rtsp_stream::prepare_input_only(session);
+      tree.put("root.<xmlattr>.status_code", status);
+      if (status != 200) {
+        tree.put("root.<xmlattr>.status_message", "Input Only admission denied or unavailable");
+        return;
+      }
+      tree.put("root.sessionUrl0", std::format("{}{}:{}", session->rtsp_url_scheme, net::addr_to_url_escaped_string(request->local_endpoint().address()), static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))));
+      tree.put(result_field, 1);
       return;
     }
     if (rtsp_stream::has_source_backend()) {
@@ -2560,9 +2600,6 @@ namespace nvhttp {
         const auto client = current_client(identity.uuid, identity.cert);
         if (!client || !permissions::allows(client->permissions, permissions::view)) {
           return {403, {}};
-        }
-        if (args.count("appid") > 1 || args.count("appuuid") > 1) {
-          return {400, {}};
         }
         const auto observation = proc::proc.published_snapshot();
         const auto current = std::pair {observation->lifetime.appid, observation->lifetime.app_uuid};
@@ -2706,9 +2743,6 @@ namespace nvhttp {
       const auto client = current_client(identity.uuid, identity.cert);
       if (!client || !permissions::allows(client->permissions, permissions::view)) {
         return 403;
-      }
-      if (args.count("appid") > 1 || args.count("appuuid") > 1) {
-        return 400;
       }
       proc::refresh(config::stream.file_apps);
       const auto current_identity = proc::proc.active_identity();

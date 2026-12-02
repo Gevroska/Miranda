@@ -7,10 +7,13 @@
 #include "../tests_common.h"
 
 // standard includes
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -19,6 +22,7 @@
 #include <vector>
 
 // local includes
+#include <src/input_only_bootstrap.h>
 #include <src/network.h>
 #include <src/rtsp.h>
 #include <src/stream.h>
@@ -116,6 +120,49 @@ TEST(StreamSessionIdentityTests, AllocationRetainsAuthenticatedUuidAndCertificat
   EXPECT_EQ(stream::session::launch_id(*session), 42U);
   EXPECT_FALSE(stream::session::source(*session));
   EXPECT_FALSE(stream::session::source_pin(*session));
+}
+
+TEST(InputOnlyBootstrapTest, DecodesOneBlackSdrFrameWithoutReferenceFrames) {
+  const auto *codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+  ASSERT_NE(codec, nullptr);
+  const auto free_context = [](AVCodecContext *context) {
+    avcodec_free_context(&context);
+  };
+  const auto free_packet = [](AVPacket *packet) {
+    av_packet_free(&packet);
+  };
+  const auto free_frame = [](AVFrame *frame) {
+    av_frame_free(&frame);
+  };
+  const std::unique_ptr<AVCodecContext, decltype(free_context)> context {avcodec_alloc_context3(codec), free_context};
+  const std::unique_ptr<AVPacket, decltype(free_packet)> packet {av_packet_alloc(), free_packet};
+  const std::unique_ptr<AVFrame, decltype(free_frame)> frame {av_frame_alloc(), free_frame};
+  ASSERT_TRUE(context);
+  ASSERT_TRUE(packet);
+  ASSERT_TRUE(frame);
+  ASSERT_EQ(avcodec_open2(context.get(), codec, nullptr), 0);
+  ASSERT_EQ(av_new_packet(packet.get(), stream::input_only_bootstrap.size()), 0);
+  std::memcpy(packet->data, stream::input_only_bootstrap.data(), stream::input_only_bootstrap.size());
+  ASSERT_EQ(avcodec_send_packet(context.get(), packet.get()), 0);
+  ASSERT_EQ(avcodec_send_packet(context.get(), nullptr), 0);
+  ASSERT_EQ(avcodec_receive_frame(context.get(), frame.get()), 0);
+  EXPECT_TRUE(frame->flags & AV_FRAME_FLAG_KEY);
+  EXPECT_EQ(frame->width, 640);
+  EXPECT_EQ(frame->height, 360);
+  EXPECT_EQ(frame->format, AV_PIX_FMT_YUV420P);
+  EXPECT_EQ(frame->color_range, AVCOL_RANGE_MPEG);
+  EXPECT_EQ(frame->colorspace, AVCOL_SPC_BT709);
+  for (int plane = 0; plane < 3; ++plane) {
+    const auto scale = plane == 0 ? 1 : 2;
+    const auto expected = plane == 0 ? 16 : 128;
+    for (int row = 0; row < frame->height / scale; ++row) {
+      const auto *pixels = frame->data[plane] + row * frame->linesize[plane];
+      EXPECT_TRUE(std::all_of(pixels, pixels + frame->width / scale, [expected](auto pixel) {
+        return pixel == expected;
+      }));
+    }
+  }
+  EXPECT_EQ(avcodec_receive_frame(context.get(), frame.get()), AVERROR_EOF);
 }
 
 TEST(StreamSessionIdentityTests, PartialStartUnwindIsIdempotentAndDoesNotConsumeRunningSessionCount) {

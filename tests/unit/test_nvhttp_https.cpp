@@ -35,6 +35,7 @@
 #include <src/nvhttp.h>
 #include <src/process.h>
 #include <src/rtsp.h>
+#include <src/stream.h>
 
 namespace {
   using namespace std::chrono_literals;
@@ -1009,6 +1010,33 @@ namespace {
     EXPECT_EQ(writes, 2U);
   }
 
+  TEST_F(ClipboardHttpsTest, InputOnlyCannotLendClipboardAccessEvenForTheSameCertificate) {
+    start_clipboard();
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::launch | permissions::clipboard_read));
+    const auto identity = nvhttp::current_client(uuid_a, credentials_a.x509);
+    ASSERT_TRUE(identity);
+    const auto token = nvhttp::test_support::make_launch_session(*identity, {{"rikey", "00112233445566778899aabbccddeeff"}, {"rikeyid", "1"}});
+    ASSERT_EQ(rtsp_stream::prepare_input_only(token), 200);
+    const auto controller = rtsp_stream::test_support::claim_input_only_stream(token);
+    ASSERT_TRUE(controller);
+    ASSERT_TRUE(stream::session::input_only(*controller));
+    const auto a = connect_client(&credentials_a);
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(reads, 0U);
+
+    start_viewer_a();
+    get(*a);
+    EXPECT_EQ(read_response(*a), marker);
+    EXPECT_EQ(reads, 1U);
+
+    viewer_a.reset();
+    EXPECT_EQ(stream::session::state(*controller), stream::session::state_e::RUNNING);
+    get(*a);
+    EXPECT_TRUE(read_response(*a, "403 Forbidden").empty());
+    EXPECT_EQ(reads, 1U);
+  }
+
   TEST_F(ClipboardHttpsTest, ViewerWithSameUuidAndDifferentCertificateCannotLendClipboardAccess) {
     ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::clipboard_read | permissions::clipboard_write));
     const auto other_identity = nvhttp::current_client(uuid_b, credentials_b.x509);
@@ -1648,8 +1676,10 @@ namespace {
 
     EXPECT_TRUE(read_list(403).empty());
     ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::list | permissions::view));
-    const std::vector<row_t> original {{0, selected.first, selected.second}, {1, other_id, other_uuid}};
-    const std::vector<row_t> reversed {{0, other_id, other_uuid}, {1, selected.first, selected.second}};
+    const auto input_only_id = proc::proc.published_snapshot()->input_only_id;
+    const row_t input_only_row {2, input_only_id, proc::catalog::input_only_uuid};
+    const std::vector<row_t> original {{0, selected.first, selected.second}, {1, other_id, other_uuid}, input_only_row};
+    const std::vector<row_t> reversed {{0, other_id, other_uuid}, {1, selected.first, selected.second}, input_only_row};
     EXPECT_EQ(read_list(200), original);
 
     const auto order = proc::catalog::json {{"order", {other_uuid, selected.second}}}.dump();
@@ -1673,7 +1703,92 @@ namespace {
     proc::proc.terminate();
     proc::proc = proc::proc_t {};
     ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::list));
+    EXPECT_EQ(read_list(200), (std::vector<row_t> {reversed.begin(), reversed.begin() + 2}));
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view));
     EXPECT_EQ(read_list(200), reversed);
+  }
+
+  TEST_F(HttpsApplicationIdentityTest, StandaloneInputOnlyLeavesApplicationAndVideoOwnershipUntouched) {
+    const auto id = proc::proc.published_snapshot()->input_only_id;
+    ASSERT_GT(id, 0);
+    const auto selection = std::string {"&appid=-1&appuuid="} + proc::catalog::input_only_uuid;
+    const auto launch = stream_path("/launch", selection, "&corever=1&localAudioPlayMode=1&virtualDisplay=1&hdrMode=1");
+    EXPECT_TRUE(exchange(launch).contains("status_code=\"403\""));
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::keyboard | permissions::view));
+    EXPECT_TRUE(exchange(launch).contains("status_code=\"403\""));  // A running process alone is not a viewing context.
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::keyboard | permissions::launch));
+    EXPECT_TRUE(exchange(stream_path("/launch", std::string {"&appid="} + std::to_string(id) + "&appuuid=" + selected.second)).contains("status_code=\"400\""));
+    EXPECT_TRUE(exchange(stream_path("/resume", selection)).contains("status_code=\"400\""));
+    ASSERT_TRUE(exchange(launch).contains("status_code=\"200\""));
+    const auto token = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(token);
+    EXPECT_EQ(token->kind, rtsp_stream::connection_kind_e::standalone_input);
+    EXPECT_EQ(token->appid, id);
+    EXPECT_EQ(token->app_uuid, proc::catalog::input_only_uuid);
+    EXPECT_FALSE(token->host_audio);
+    EXPECT_FALSE(token->source);
+    EXPECT_EQ(token->source_generation, 0U);
+    EXPECT_FALSE(token->control_context);
+    const auto controller = rtsp_stream::test_support::claim_input_only_stream(token);
+    ASSERT_TRUE(controller);
+    EXPECT_FALSE(rtsp_stream::test_support::claim_input_only_stream(token));
+    EXPECT_FALSE(stream::session::source_pin(*controller));
+    EXPECT_EQ(rtsp_stream::session_count(), 0);
+
+    const auto identity = nvhttp::current_client(uuid_a, credentials_a.x509);
+    ASSERT_TRUE(identity);
+    auto viewer = rtsp_stream::test_support::start_clipboard_stream(uuid_a, identity->cert);
+    EXPECT_EQ(rtsp_stream::session_count(), 1);
+    EXPECT_EQ(stream::session::state(*controller), stream::session::state_e::RUNNING);
+    viewer.reset();
+    EXPECT_EQ(rtsp_stream::session_count(), 0);
+    EXPECT_EQ(stream::session::state(*controller), stream::session::state_e::RUNNING);
+    EXPECT_EQ(proc::proc.active_identity(), selected);
+    EXPECT_EQ(source_preparations, 0);
+    EXPECT_EQ(encoder_probes, 0);
+    EXPECT_EQ(source_rollbacks, 0);
+
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::keyboard | permissions::view));
+    EXPECT_EQ(stream::session::state(*controller), stream::session::state_e::STOPPING);
+  }
+
+  TEST_F(HttpsApplicationIdentityTest, ViewOnlyInputRequiresAndExpiresWithTheExactViewingContext) {
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view | permissions::controller));
+    const auto identity = nvhttp::current_client(uuid_a, credentials_a.x509);
+    ASSERT_TRUE(identity);
+    auto viewer_a = rtsp_stream::test_support::start_clipboard_stream(uuid_a, identity->cert);
+    auto viewer_b = rtsp_stream::test_support::start_clipboard_stream(uuid_b, credentials_b.x509);
+    const auto id = proc::proc.published_snapshot()->input_only_id;
+    const auto request = stream_path("/launch", std::string {"&appid="} + std::to_string(id));
+    ASSERT_TRUE(exchange(request).contains("status_code=\"200\""));
+    const auto token = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(token);
+    EXPECT_EQ(token->kind, rtsp_stream::connection_kind_e::attached_input);
+    const auto controller = rtsp_stream::test_support::claim_input_only_stream(token);
+    ASSERT_TRUE(controller);
+    EXPECT_EQ(rtsp_stream::session_count(), 2);
+
+    viewer_a.reset();
+    EXPECT_EQ(stream::session::state(*controller), stream::session::state_e::RUNNING);
+    EXPECT_EQ(rtsp_stream::session_count(), 1);
+    ASSERT_TRUE(exchange(request).contains("status_code=\"200\""));
+    const auto pending = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(pending);
+    viewer_b.reset();
+    EXPECT_EQ(stream::session::state(*controller), stream::session::state_e::STOPPING);
+    auto later = rtsp_stream::test_support::start_clipboard_stream(uuid_a, identity->cert);
+    EXPECT_FALSE(rtsp_stream::test_support::token_authorized(pending));
+    EXPECT_FALSE(rtsp_stream::test_support::claim_input_only_stream(pending));
+
+    ASSERT_TRUE(exchange(request).contains("status_code=\"200\""));
+    const auto revoked = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(revoked);
+    ASSERT_TRUE(nvhttp::update_client(uuid_a, std::nullopt, permissions::view));
+    EXPECT_FALSE(rtsp_stream::test_support::claim_input_only_stream(revoked));
+    EXPECT_EQ(rtsp_stream::session_count(), 1);
+    EXPECT_EQ(proc::proc.active_identity(), selected);
+    EXPECT_EQ(source_preparations, 0);
+    EXPECT_EQ(encoder_probes, 0);
   }
 
   TEST_F(HttpsApplicationIdentityTest, ViewOnlySameAppSelectorsPrepareFreshSourceWithoutExecutingEditedCommands) {
