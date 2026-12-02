@@ -10,6 +10,7 @@
 #include <expected>
 #ifdef SUNSHINE_TESTS
   #include <filesystem>
+  #include <functional>
 #endif
 #include <optional>
 
@@ -79,5 +80,22 @@ namespace platf::sudovda::inventory {
 #ifdef SUNSHINE_TESTS
   /** @brief Run the same package file and catalog verifier on an unopened, private test package. */
   std::expected<void, package_failure_t> test_verify_package_files(const std::filesystem::path &directory, const package_pin_t &pin);
+
+  /** @brief Synthetic result from one Windows driver policy invocation. */
+  struct test_trust_result_t {
+    std::uint32_t status {};  ///< WinTrust result.
+    std::optional<std::uint32_t> chain_errors;  ///< Signer and timestamp chain errors, if available.
+  };
+
+  /** @brief Supply inventory, package mapping and trust results while retaining real NTFS file holds. */
+  struct test_package_binding_t {
+    std::array<observation_t, 2> observations;
+    std::array<std::filesystem::path, 2> store_infs;
+    std::filesystem::path published_inf;
+    std::function<test_trust_result_t(const std::filesystem::path &member, const std::filesystem::path &catalog, std::uint32_t revocation, std::uint32_t flags)> verify_trust;
+  };
+
+  /** @brief Exercise production binding and member trust orchestration with scripted native results. */
+  std::expected<package_observation_t, package_failure_t> test_verify_package_binding(const test_package_binding_t &binding, const package_pin_t &pin);
 #endif
 }  // namespace platf::sudovda::inventory

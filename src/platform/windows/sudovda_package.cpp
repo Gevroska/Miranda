@@ -149,7 +149,8 @@ namespace platf::sudovda::inventory {
     }
 
     result_t<file_handle_t> hold_path(const std::filesystem::path &path, field location, bool directory) {
-      const DWORD access = directory ? FILE_READ_ATTRIBUTES : GENERIC_READ;
+      // Attribute-only opens do not participate in sharing enforcement on NTFS.
+      const DWORD access = directory ? FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES : GENERIC_READ;
       const DWORD share = directory ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
       const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_SEQUENTIAL_SCAN);
       const auto native_handle = CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING, flags, nullptr);
@@ -184,6 +185,11 @@ namespace platf::sudovda::inventory {
         return fail(errc::unexpected_path, location);
       }
       auto path = directory.root_path();
+      auto root = hold_path(path, location, true);
+      if (!root) {
+        return std::unexpected(root.error());
+      }
+      directories.push_back(std::move(*root));
       for (const auto &component : directory.relative_path()) {
         path /= component;
         auto handle = hold_path(path, location, true);
@@ -258,6 +264,8 @@ namespace platf::sudovda::inventory {
       decltype(&CryptCATOpen) open;
       decltype(&CryptCATClose) close;
       decltype(&CryptCATGetMemberInfo) member;
+      decltype(&WTHelperProvDataFromStateData) provider;
+      decltype(&WTHelperGetProvSignerFromChain) signer;
     };
 
     struct catalog_member_t {
@@ -291,7 +299,45 @@ namespace platf::sudovda::inventory {
       return result;
     }
 
-    result_t<void> verify_member(const std::filesystem::path &catalog_path, HCATADMIN context, const std::filesystem::path &path, HANDLE file, catalog_member_t &member, field location) {
+    struct trust_result_t {
+      DWORD status;
+      std::optional<DWORD> chain_errors;
+    };
+
+    std::optional<DWORD> signer_chain_errors(const catalog_functions_t &api, HANDLE state) {
+      auto *provider = api.provider(state);
+      if (!provider || !provider->csSigners) {
+        return std::nullopt;
+      }
+      DWORD errors {};
+      for (DWORD index = 0; index < provider->csSigners; ++index) {
+        const auto *signer = api.signer(provider, index, FALSE, 0);
+        if (!signer || !signer->pChainContext) {
+          return std::nullopt;
+        }
+        errors |= signer->pChainContext->TrustStatus.dwErrorStatus;
+        for (DWORD counter = 0; counter < signer->csCounterSigners; ++counter) {
+          const auto *timestamp = api.signer(provider, index, TRUE, counter);
+          if (!timestamp || !timestamp->pChainContext) {
+            return std::nullopt;
+          }
+          errors |= timestamp->pChainContext->TrustStatus.dwErrorStatus;
+        }
+      }
+      return errors;
+    }
+
+    trust_result_t verify_driver_policy(const catalog_functions_t &api, WINTRUST_DATA &data) {
+      GUID action = DRIVER_ACTION_VERIFY;
+      const auto window = static_cast<HWND>(INVALID_HANDLE_VALUE);
+      const DWORD status = static_cast<DWORD>(WinVerifyTrust(window, &action, &data));
+      const auto chain_errors = status == ERROR_SUCCESS && data.hWVTStateData ? signer_chain_errors(api, data.hWVTStateData) : std::nullopt;
+      data.dwStateAction = WTD_STATEACTION_CLOSE;
+      WinVerifyTrust(window, &action, &data);
+      return {status, chain_errors};
+    }
+
+    result_t<void> verify_member(const std::filesystem::path &catalog_path, HCATADMIN context, const std::filesystem::path &path, HANDLE file, catalog_member_t &member, field location, const auto &trust) {
       WINTRUST_CATALOG_INFO source {};
       source.cbStruct = sizeof(source);
       source.pcwszCatalogFilePath = catalog_path.c_str();
@@ -305,21 +351,42 @@ namespace platf::sudovda::inventory {
       WINTRUST_DATA data {};
       data.cbStruct = sizeof(data);
       data.dwUIChoice = WTD_UI_NONE;
-      data.fdwRevocationChecks = WTD_REVOKE_NONE;
+      data.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
       data.dwUnionChoice = WTD_CHOICE_CATALOG;
       data.pCatalog = &source;
       data.dwStateAction = WTD_STATEACTION_VERIFY;
-      data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4;
+      data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_DISABLE_MD2_MD4;
 
-      GUID action = DRIVER_ACTION_VERIFY;
-      const auto window = static_cast<HWND>(INVALID_HANDLE_VALUE);
-      const LONG status = WinVerifyTrust(window, &action, &data);
-      data.dwStateAction = WTD_STATEACTION_CLOSE;
-      WinVerifyTrust(window, &action, &data);
-      if (status != ERROR_SUCCESS) {
-        return fail(errc::untrusted_catalog, location, static_cast<DWORD>(status));
+      const auto result = trust(data);
+      if (result.status != ERROR_SUCCESS) {
+        return fail(errc::untrusted_catalog, location, result.status);
+      }
+      // Some trust providers report chain revocation details separately from their policy status.
+      const DWORD errors = result.chain_errors.value_or(CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
+      if (errors & CERT_TRUST_IS_REVOKED) {
+        return fail(errc::untrusted_catalog, location, CERT_E_REVOKED);
+      }
+      if (errors & CERT_TRUST_IS_OFFLINE_REVOCATION) {
+        return fail(errc::untrusted_catalog, location, CRYPT_E_REVOCATION_OFFLINE);
+      }
+      if (errors & CERT_TRUST_REVOCATION_STATUS_UNKNOWN) {
+        return fail(errc::untrusted_catalog, location, CERT_E_REVOCATION_FAILURE);
       }
       return {};
+    }
+
+    struct catalog_input_t {
+      const std::filesystem::path &path;
+      HANDLE file;
+      catalog_member_t &member;
+    };
+
+    result_t<void> verify_both_members(const std::filesystem::path &catalog, HCATADMIN context, const catalog_input_t &inf, const catalog_input_t &driver, const auto &trust) {
+      const auto trusted_inf = verify_member(catalog, context, inf.path, inf.file, inf.member, field::store_inf, trust);
+      if (!trusted_inf) {
+        return trusted_inf;
+      }
+      return verify_member(catalog, context, driver.path, driver.file, driver.member, field::driver_dll, trust);
     }
 
     result_t<void> verify_catalog(const std::filesystem::path &catalog_path, const std::filesystem::path &inf_path, HANDLE inf, const std::filesystem::path &driver_path, HANDLE driver) {
@@ -334,9 +401,11 @@ namespace platf::sudovda::inventory {
         wintrust_function<decltype(api.hash)>(module.get(), "CryptCATAdminCalcHashFromFileHandle2"),
         wintrust_function<decltype(api.open)>(module.get(), "CryptCATOpen"),
         wintrust_function<decltype(api.close)>(module.get(), "CryptCATClose"),
-        wintrust_function<decltype(api.member)>(module.get(), "CryptCATGetMemberInfo")
+        wintrust_function<decltype(api.member)>(module.get(), "CryptCATGetMemberInfo"),
+        wintrust_function<decltype(api.provider)>(module.get(), "WTHelperProvDataFromStateData"),
+        wintrust_function<decltype(api.signer)>(module.get(), "WTHelperGetProvSignerFromChain")
       };
-      if (!api.acquire || !api.release || !api.hash || !api.open || !api.close || !api.member) {
+      if (!api.acquire || !api.release || !api.hash || !api.open || !api.close || !api.member || !api.provider || !api.signer) {
         return fail(errc::query_failed, field::catalog, ERROR_PROC_NOT_FOUND);
       }
 
@@ -364,11 +433,10 @@ namespace platf::sudovda::inventory {
       if (!driver_member) {
         return std::unexpected(driver_member.error());
       }
-      auto trusted_inf = verify_member(catalog_path, context.get(), inf_path, inf, *inf_member, field::store_inf);
-      if (!trusted_inf) {
-        return trusted_inf;
-      }
-      return verify_member(catalog_path, context.get(), driver_path, driver, *driver_member, field::driver_dll);
+      const auto trust = [&api](WINTRUST_DATA &data) {
+        return verify_driver_policy(api, data);
+      };
+      return verify_both_members(catalog_path, context.get(), {inf_path, inf, *inf_member}, {driver_path, driver, *driver_member}, trust);
     }
 
     struct held_package_t {
@@ -377,7 +445,7 @@ namespace platf::sudovda::inventory {
       file_handle_t driver;
     };
 
-    result_t<held_package_t> verify_files(const std::filesystem::path &inf_path, const std::filesystem::path &catalog_path, const package_pin_t &pin) {
+    result_t<held_package_t> verify_files(const std::filesystem::path &inf_path, const std::filesystem::path &catalog_path, const package_pin_t &pin, const auto &check_catalog) {
       auto inf = hold_pinned_file(inf_path, pin.inf, field::store_inf);
       if (!inf) {
         return std::unexpected(inf.error());
@@ -391,62 +459,66 @@ namespace platf::sudovda::inventory {
       if (!driver) {
         return std::unexpected(driver.error());
       }
-      if (const auto trusted = verify_catalog(catalog_path, inf_path, inf->get(), driver_path, driver->get()); !trusted) {
+      if (const auto trusted = check_catalog(catalog_path, inf_path, inf->get(), driver_path, driver->get()); !trusted) {
         return std::unexpected(trusted.error());
       }
       return held_package_t {std::move(*inf), std::move(*catalog), std::move(*driver)};
     }
+
+    result_t<package_observation_t> verify_binding(const package_pin_t &pin, const auto &inspect_device, const auto &resolve_package, const auto &select_catalog, const auto &check_catalog) {
+      if (!valid_pin(pin)) {
+        return fail(errc::invalid_pin, field::driver_store);
+      }
+      const auto first = inspect_device();
+      if (!first) {
+        return std::unexpected(package_failure_t {errc::inventory_failed, field::inventory, 0, first.error()});
+      }
+      const auto paths = resolve_package(*first);
+      if (!paths) {
+        return std::unexpected(paths.error());
+      }
+
+      std::vector<file_handle_t> directories;
+      if (const auto held = hold_directories(paths->published_inf.parent_path(), field::published_inf, directories); !held) {
+        return std::unexpected(held.error());
+      }
+      const auto store = paths->store_inf.parent_path();
+      if (const auto held = hold_directories(store, field::driver_store, directories); !held) {
+        return std::unexpected(held.error());
+      }
+      const auto published = hold_pinned_file(paths->published_inf, pin.inf, field::published_inf);
+      if (!published) {
+        return std::unexpected(published.error());
+      }
+      const auto selected_catalog = select_catalog(paths->published_inf);
+      if (!selected_catalog) {
+        return std::unexpected(selected_catalog.error());
+      }
+      const auto package = verify_files(paths->store_inf, store / *selected_catalog, pin, check_catalog);
+      if (!package) {
+        return std::unexpected(package.error());
+      }
+
+      auto last = inspect_device();
+      if (!last) {
+        return std::unexpected(package_failure_t {errc::changed, field::inventory, 0, last.error()});
+      }
+      if (*first != *last) {
+        return fail(errc::changed, field::inventory);
+      }
+      const auto repeated_paths = resolve_package(*last);
+      if (!repeated_paths) {
+        return std::unexpected(repeated_paths.error());
+      }
+      if (paths->store_inf.native() != repeated_paths->store_inf.native() || paths->published_inf.native() != repeated_paths->published_inf.native()) {
+        return fail(errc::changed, field::driver_store);
+      }
+      return package_observation_t {std::move(*last), pin};
+    }
   }  // namespace
 
   result_t<package_observation_t> verify_installed_package(const package_pin_t &pin) {
-    if (!valid_pin(pin)) {
-      return fail(errc::invalid_pin, field::driver_store);
-    }
-    const auto first = inspect();
-    if (!first) {
-      return std::unexpected(package_failure_t {errc::inventory_failed, field::inventory, 0, first.error()});
-    }
-    const auto paths = resolve_paths(*first);
-    if (!paths) {
-      return std::unexpected(paths.error());
-    }
-
-    std::vector<file_handle_t> directories;
-    if (const auto held = hold_directories(paths->published_inf.parent_path(), field::published_inf, directories); !held) {
-      return std::unexpected(held.error());
-    }
-    const auto store = paths->store_inf.parent_path();
-    if (const auto held = hold_directories(store, field::driver_store, directories); !held) {
-      return std::unexpected(held.error());
-    }
-    const auto published = hold_pinned_file(paths->published_inf, pin.inf, field::published_inf);
-    if (!published) {
-      return std::unexpected(published.error());
-    }
-    const auto selected_catalog = query_catalog_name(paths->published_inf);
-    if (!selected_catalog) {
-      return std::unexpected(selected_catalog.error());
-    }
-    const auto package = verify_files(paths->store_inf, store / *selected_catalog, pin);
-    if (!package) {
-      return std::unexpected(package.error());
-    }
-
-    auto last = inspect();
-    if (!last) {
-      return std::unexpected(package_failure_t {errc::changed, field::inventory, 0, last.error()});
-    }
-    if (*first != *last) {
-      return fail(errc::changed, field::inventory);
-    }
-    const auto repeated_paths = resolve_paths(*last);
-    if (!repeated_paths) {
-      return std::unexpected(repeated_paths.error());
-    }
-    if (paths->store_inf.native() != repeated_paths->store_inf.native() || paths->published_inf.native() != repeated_paths->published_inf.native()) {
-      return fail(errc::changed, field::driver_store);
-    }
-    return package_observation_t {std::move(*last), pin};
+    return verify_binding(pin, inspect, resolve_paths, query_catalog_name, verify_catalog);
   }
 
 #ifdef SUNSHINE_TESTS
@@ -458,10 +530,34 @@ namespace platf::sudovda::inventory {
     if (const auto held = hold_directories(directory, field::driver_store, directories); !held) {
       return std::unexpected(held.error());
     }
-    if (const auto verified = verify_files(directory / inf_name, directory / catalog_name, pin); !verified) {
+    if (const auto verified = verify_files(directory / inf_name, directory / catalog_name, pin, verify_catalog); !verified) {
       return std::unexpected(verified.error());
     }
     return {};
+  }
+
+  result_t<package_observation_t> test_verify_package_binding(const test_package_binding_t &binding, const package_pin_t &pin) {
+    std::size_t inspections {};
+    std::size_t mappings {};
+    const auto inspect_device = [&]() -> std::expected<observation_t, failure_t> {
+      return binding.observations.at(inspections++);
+    };
+    const auto resolve_package = [&](const observation_t &) -> result_t<package_paths_t> {
+      return package_paths_t {binding.published_inf, binding.store_infs.at(mappings++)};
+    };
+    const auto select_catalog = [](const std::filesystem::path &) -> result_t<std::wstring> {
+      return std::wstring {catalog_name};
+    };
+    const auto check_catalog = [&](const std::filesystem::path &catalog, const std::filesystem::path &inf, HANDLE inf_file, const std::filesystem::path &driver, HANDLE driver_file) {
+      catalog_member_t inf_member {pin.inf, L"synthetic INF"};
+      catalog_member_t driver_member {pin.driver, L"synthetic DLL"};
+      const auto trust = [&](const WINTRUST_DATA &data) -> trust_result_t {
+        const auto result = binding.verify_trust(data.pCatalog->pcwszMemberFilePath, data.pCatalog->pcwszCatalogFilePath, data.fdwRevocationChecks, data.dwProvFlags);
+        return {result.status, result.chain_errors};
+      };
+      return verify_both_members(catalog, nullptr, {inf, inf_file, inf_member}, {driver, driver_file, driver_member}, trust);
+    };
+    return verify_binding(pin, inspect_device, resolve_package, select_catalog, check_catalog);
   }
 #endif
 }  // namespace platf::sudovda::inventory
