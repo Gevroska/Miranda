@@ -344,7 +344,12 @@ namespace {
       FAIL() << "Could not create file symlink fixture, error " << error;
     }
     refuses_leaf(error_e::unsafe);
-    EXPECT_TRUE(fs::is_symlink(journal_path()));
+    WIN32_FIND_DATAW attributes {};
+    const auto find = FindFirstFileW(journal_path().c_str(), &attributes);
+    ASSERT_NE(find, INVALID_HANDLE_VALUE) << GetLastError();
+    EXPECT_TRUE(FindClose(find));
+    ASSERT_NE(attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
+    EXPECT_EQ(attributes.dwReserved0, IO_REPARSE_TAG_SYMLINK);
     EXPECT_EQ(read_file(target), "retained target");
   }
 
