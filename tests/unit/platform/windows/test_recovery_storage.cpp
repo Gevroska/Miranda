@@ -203,7 +203,10 @@ namespace {
         anchor.reset();
         EXPECT_EQ(RegDeleteTreeW(HKEY_CURRENT_USER, roots.registry_anchor.c_str()), ERROR_SUCCESS);
       }
-      if (directory_created) {
+      if (created_symlink != symlink_e::none) {
+        remove_fixture_symlink();
+      }
+      if (directory_created && created_symlink == symlink_e::none) {
         std::error_code error;
         trace_symlink("[recovery file symlink] filesystem cleanup begins\n");
         fs::remove_all(roots.program_data, error);
@@ -213,6 +216,32 @@ namespace {
       trace_symlink("[recovery file symlink] BaseTest::TearDown begins\n");
       BaseTest::TearDown();
       trace_symlink("[recovery file symlink] BaseTest::TearDown returned\n");
+    }
+
+    void remove_fixture_symlink() {
+      const auto directory_link = created_symlink == symlink_e::directory;
+      const auto path = directory_link ? recovery_path() : journal_path();
+      trace_symlink("[recovery file symlink] symlink cleanup begins\n");
+      WIN32_FIND_DATAW attributes {};
+      const auto find = FindFirstFileW(path.c_str(), &attributes);
+      ASSERT_NE(find, INVALID_HANDLE_VALUE) << GetLastError();
+      ASSERT_TRUE(FindClose(find)) << GetLastError();
+      constexpr DWORD mask = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+      const DWORD expected = FILE_ATTRIBUTE_REPARSE_POINT | (directory_link ? FILE_ATTRIBUTE_DIRECTORY : 0);
+      ASSERT_EQ(attributes.dwFileAttributes & mask, expected);
+      ASSERT_EQ(attributes.dwReserved0, IO_REPARSE_TAG_SYMLINK);
+
+      // Remove the link itself before recursive cleanup of the private fixture.
+      trace_symlink("[recovery file symlink] DeleteFileW begins\n");
+      const auto removed = directory_link ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str());
+      trace_symlink("[recovery file symlink] DeleteFileW returned\n");
+      ASSERT_TRUE(removed) << GetLastError();
+      const auto remaining = GetFileAttributesW(path.c_str());
+      const auto error = GetLastError();
+      ASSERT_EQ(remaining, INVALID_FILE_ATTRIBUTES);
+      ASSERT_EQ(error, ERROR_FILE_NOT_FOUND);
+      created_symlink = symlink_e::none;
+      trace_symlink("[recovery file symlink] symlink cleanup confirmed absence\n");
     }
 
     void start_symlink_trace() {
@@ -321,6 +350,12 @@ namespace {
     test::roots_t roots;
     registry_handle_t anchor, software, product, recovery;
     bool directory_created {};
+    enum class symlink_e {
+      none,
+      file,
+      directory
+    };
+    symlink_e created_symlink = symlink_e::none;
     native_handle_t symlink_trace;
   };
 
@@ -392,6 +427,7 @@ namespace {
       trace_symlink("[recovery file symlink] CreateSymbolicLinkW failed\n");
       FAIL() << "Could not create file symlink fixture, error " << error;
     }
+    created_symlink = symlink_e::file;
     trace_symlink("[recovery file symlink] CreateSymbolicLinkW succeeded\n");
     refuses_leaf(error_e::unsafe);
     WIN32_FIND_DATAW attributes {};
@@ -627,8 +663,8 @@ namespace {
       }
       FAIL() << "Could not create directory symlink fixture, error " << error;
     }
+    created_symlink = symlink_e::directory;
     refuses(error_e::unsafe);
-    ASSERT_TRUE(RemoveDirectoryW(recovery_path().c_str()));
   }
 
   TEST_F(RecoveryStorageTest, SharingFailureIsUnreadable) {
