@@ -369,12 +369,15 @@ jobs:
 
       - name: Run tests
         id: test
+        # Recent passing AMD64 and ARM64 test steps each took under three minutes.
+        timeout-minutes: 15
         # Keep child-process tests in a native Windows context after the MSYS2 build.
         shell: pwsh
         working-directory: cmake-build-ci/tests
         env:
           MSYS2_LOCATION: ${{ steps.setup-msys2.outputs.msys2-location }}
           MATRIX_MSYSTEM: ${{ matrix.msystem }}
+          MIRANDA_TRACE_RECOVERY_FILE_SYMLINK: ${{ matrix.name == 'Windows-AMD64' && '1' || '0' }}
         run: |
           $runtimeBin = Join-Path $env:MSYS2_LOCATION "$env:MATRIX_MSYSTEM/bin"
           if (-not (Test-Path -LiteralPath $runtimeBin -PathType Container)) {
