@@ -9,7 +9,6 @@
   // standard includes
   #include <algorithm>
   #include <array>
-  #include <cstdio>
   #include <filesystem>
   #include <fstream>
   #include <iterator>
@@ -148,10 +147,7 @@ namespace {
   class RecoveryStorageTest: public BaseTest {
   protected:
     void SetUp() override {
-      start_symlink_trace();
-      trace_symlink("[recovery file symlink] BaseTest::SetUp begins\n");
       BaseTest::SetUp();
-      trace_symlink("[recovery file symlink] NTFS fixture setup begins\n");
       GUID guid {};
       std::array<wchar_t, 39> id {};
       ASSERT_EQ(CoCreateGuid(&guid), S_OK);
@@ -177,7 +173,6 @@ namespace {
       ASSERT_TRUE(create_directory(product_path(), directory_sddl()));
       ASSERT_TRUE(create_directory(recovery_path(), directory_sddl()));
 
-      trace_symlink("[recovery file symlink] registry fixture setup begins\n");
       anchor = create_key(HKEY_CURRENT_USER, roots.registry_anchor.c_str(), registry_sddl());
       ASSERT_TRUE(anchor);
       software = create_key(anchor.get(), L"SOFTWARE", registry_sddl());
@@ -191,11 +186,9 @@ namespace {
       ASSERT_TRUE(directory);
       ASSERT_NE(file_id(directory.get()), directory_id_t {});
       ASSERT_EQ(write_manifest(manifest()), ERROR_SUCCESS);
-      trace_symlink("[recovery file symlink] fixture setup complete\n");
     }
 
     void TearDown() override {
-      trace_symlink("[recovery file symlink] registry cleanup begins\n");
       recovery.reset();
       product.reset();
       software.reset();
@@ -208,20 +201,15 @@ namespace {
       }
       if (directory_created && created_symlink == symlink_e::none) {
         std::error_code error;
-        trace_symlink("[recovery file symlink] filesystem cleanup begins\n");
         fs::remove_all(roots.program_data, error);
-        trace_symlink("[recovery file symlink] filesystem cleanup returned\n");
         EXPECT_FALSE(error) << error.message();
       }
-      trace_symlink("[recovery file symlink] BaseTest::TearDown begins\n");
       BaseTest::TearDown();
-      trace_symlink("[recovery file symlink] BaseTest::TearDown returned\n");
     }
 
     void remove_fixture_symlink() {
       const auto directory_link = created_symlink == symlink_e::directory;
       const auto path = directory_link ? recovery_path() : journal_path();
-      trace_symlink("[recovery file symlink] symlink cleanup begins\n");
       WIN32_FIND_DATAW attributes {};
       const auto find = FindFirstFileW(path.c_str(), &attributes);
       ASSERT_NE(find, INVALID_HANDLE_VALUE) << GetLastError();
@@ -232,47 +220,13 @@ namespace {
       ASSERT_EQ(attributes.dwReserved0, IO_REPARSE_TAG_SYMLINK);
 
       // Remove the link itself before recursive cleanup of the private fixture.
-      trace_symlink("[recovery file symlink] DeleteFileW begins\n");
       const auto removed = directory_link ? RemoveDirectoryW(path.c_str()) : DeleteFileW(path.c_str());
-      trace_symlink("[recovery file symlink] DeleteFileW returned\n");
       ASSERT_TRUE(removed) << GetLastError();
       const auto remaining = GetFileAttributesW(path.c_str());
       const auto error = GetLastError();
       ASSERT_EQ(remaining, INVALID_FILE_ATTRIBUTES);
       ASSERT_EQ(error, ERROR_FILE_NOT_FOUND);
       created_symlink = symlink_e::none;
-      trace_symlink("[recovery file symlink] symlink cleanup confirmed absence\n");
-    }
-
-    void start_symlink_trace() {
-      const auto *info = ::testing::UnitTest::GetInstance()->current_test_info();
-      if (!info || std::string_view {info->name()} != "ProvisionedLeafRejectsFileSymlinks") {
-        return;
-      }
-      wchar_t enabled[2] {};
-      if (GetEnvironmentVariableW(L"MIRANDA_TRACE_RECOVERY_FILE_SYMLINK", enabled, 2) != 1 || enabled[0] != L'1') {
-        return;
-      }
-
-      // BaseTest captures both standard streams. Keep a separate handle to the runner's stderr.
-      const auto original = GetStdHandle(STD_ERROR_HANDLE);
-      const auto process = GetCurrentProcess();
-      HANDLE duplicate {};
-      if (original && original != INVALID_HANDLE_VALUE && DuplicateHandle(process, original, process, &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        symlink_trace.reset(duplicate);
-      } else {
-        std::fputs("[recovery file symlink] could not duplicate stderr\n", stderr);
-        std::fflush(stderr);
-      }
-    }
-
-    void trace_symlink(std::string_view message) const {
-      if (symlink_trace) {
-        const auto last_error = GetLastError();
-        DWORD written {};
-        WriteFile(symlink_trace.get(), message.data(), static_cast<DWORD>(message.size()), &written, nullptr);
-        SetLastError(last_error);
-      }
     }
 
     std::wstring directory_sddl(std::wstring_view extra = {}) const {
@@ -340,9 +294,7 @@ namespace {
     }
 
     void refuses_leaf(error_e error) const {
-      trace_symlink("[recovery file symlink] inspect_provisioned_leaf begins\n");
       const auto leaf = test::inspect_provisioned_leaf(roots);
-      trace_symlink("[recovery file symlink] inspect_provisioned_leaf returned\n");
       ASSERT_FALSE(leaf);
       EXPECT_EQ(leaf.error(), error);
     }
@@ -356,7 +308,6 @@ namespace {
       directory
     };
     symlink_e created_symlink = symlink_e::none;
-    native_handle_t symlink_trace;
   };
 
   TEST_F(RecoveryStorageTest, DeclaredModesHaveActualHeldHandlesAndStableRecheck) {
@@ -415,33 +366,23 @@ namespace {
 
   TEST_F(RecoveryStorageTest, ProvisionedLeafRejectsFileSymlinks) {
     const auto target = recovery_path() / L"other.state";
-    trace_symlink("[recovery file symlink] target creation begins\n");
     ASSERT_TRUE(create_file(target, directory_sddl(), "retained target"));
-    trace_symlink("[recovery file symlink] CreateSymbolicLinkW begins\n");
     if (!CreateSymbolicLinkW(journal_path().c_str(), target.c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
       const auto error = GetLastError();
       if (error == ERROR_PRIVILEGE_NOT_HELD || error == ERROR_ACCESS_DENIED) {
-        trace_symlink("[recovery file symlink] CreateSymbolicLinkW lacked permission\n");
         GTEST_SKIP() << "Creating a symlink requires Developer Mode or the applicable privilege";
       }
-      trace_symlink("[recovery file symlink] CreateSymbolicLinkW failed\n");
       FAIL() << "Could not create file symlink fixture, error " << error;
     }
     created_symlink = symlink_e::file;
-    trace_symlink("[recovery file symlink] CreateSymbolicLinkW succeeded\n");
     refuses_leaf(error_e::unsafe);
     WIN32_FIND_DATAW attributes {};
-    trace_symlink("[recovery file symlink] FindFirstFileW begins\n");
     const auto find = FindFirstFileW(journal_path().c_str(), &attributes);
-    trace_symlink("[recovery file symlink] FindFirstFileW returned\n");
     ASSERT_NE(find, INVALID_HANDLE_VALUE) << GetLastError();
     EXPECT_TRUE(FindClose(find));
-    trace_symlink("[recovery file symlink] FindClose returned\n");
     ASSERT_NE(attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT, 0u);
     EXPECT_EQ(attributes.dwReserved0, IO_REPARSE_TAG_SYMLINK);
-    trace_symlink("[recovery file symlink] target read begins\n");
     EXPECT_EQ(read_file(target), "retained target");
-    trace_symlink("[recovery file symlink] target read returned\n");
   }
 
   TEST_F(RecoveryStorageTest, ProvisionedLeafReportsSharingAndAccessFailures) {
