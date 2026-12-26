@@ -58,10 +58,13 @@ jobs:
           - os: "macos-15"
             name: "macOS-arm64"
             arch: "arm64"
+            dependency_timeout: 30
             build_docs: "ON"
           - os: "macos-15-intel"
             name: "macOS-x86_64"
             arch: "x86_64"
+            # Homebrew may need to compile dependencies from source on Intel.
+            dependency_timeout: 300
             build_docs: "OFF"
     steps:
       - name: Install Apple certificate
@@ -82,7 +85,7 @@ jobs:
         run: sudo xcode-select --switch /Applications/Xcode_16.2.app
 
       - name: Install dependencies
-        timeout-minutes: 5
+        timeout-minutes: ${{ matrix.dependency_timeout }}
         run: |
           brew install --force \
             boost \
