@@ -81,8 +81,29 @@ jobs:
         if: matrix.arch == 'arm64'
         run: sudo xcode-select --switch /Applications/Xcode_16.2.app
 
-      - name: Install dependencies
-        timeout-minutes: 5
+      - name: Install Intel dependencies
+        if: matrix.arch == 'x86_64'
+        timeout-minutes: 20
+        env:
+          # Homebrew stopped publishing Intel bottles. Use a matching set from August 2026.
+          CORE_REVISION: 25eebbf835c90a0a0635402969d80ed42c277756
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+        run: |
+          core="$(brew --repository homebrew/core)"
+          if [[ ! -d "$core/.git" ]]; then
+            git init --quiet "$core"
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+          fi
+          git -C "$core" fetch --quiet --depth=1 --no-tags origin "$CORE_REVISION"
+          git -C "$core" checkout --quiet --detach "$CORE_REVISION"
+
+          # The runner supplies CMake and Node. Only the ARM job builds the docs.
+          brew install --force-bottle boost pkgconf icu4c@78 miniupnpc openssl@3 opus qtbase qtsvg
+
+      - name: Install ARM dependencies
+        if: matrix.arch == 'arm64'
+        timeout-minutes: 30
         run: |
           brew install --force \
             boost \
