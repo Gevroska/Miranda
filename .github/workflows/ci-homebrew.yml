@@ -177,12 +177,19 @@ jobs:
 
           echo "DISPLAY=${DISPLAY}" >> "${GITHUB_ENV}"
 
+      - name: Configure Homebrew validation downloads
+        if: matrix.release != true
+        # Homebrew's API metadata fetch can time out after five seconds of inactivity.
+        run: printf '%s\n' 'retry = 2' 'retry-max-time = 60' > "$RUNNER_TEMP/homebrew-validation.curlrc"
+
       - run: echo "::add-matcher::.github/matchers/gcc-strip3.json"
       # The pinned action commits only inside disposable runner checkouts when publish is false.
       - name: Validate Homebrew Formula
         id: test
         if: matrix.release != true
         uses: LizardByte/actions/actions/release_homebrew@28374bf43cc8b6ee88b9b8a3419b2ac7a6573906
+        env:
+          HOMEBREW_CURLRC: ${{ runner.temp }}/homebrew-validation.curlrc
         with:
           actionlint_config: "---\n# empty config"
           formula_file: ${{ github.workspace }}/homebrew/sunshine.rb
