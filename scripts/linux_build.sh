@@ -690,11 +690,20 @@ function run_step_deps() {
 
   # install node from nvm
   if [[ "$nvm_node" == 1 ]]; then
-    local nvm_url="https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh"
+    local nvm_version="v0.42.0"
+    local nvm_url="https://raw.githubusercontent.com/nvm-sh/nvm/${nvm_version}/install.sh"
     local nvm_installer="${build_dir}/install-nvm.sh"
     local nvm_sha256="0c41bdc6d7fb9aa87d07a6e2dbac8584bc0ef76d59a2bfab625a83fe36917b80"
-    wget --no-verbose --max-redirect=0 --timeout=30 --tries=3 \
-      --retry-on-http-error=429,500,502,503,504 -O "$nvm_installer" "$nvm_url"
+    local -a fetch_nvm=(wget --max-redirect=0 --timeout=30 -O "$nvm_installer")
+    "${fetch_nvm[@]}" --tries=2 --retry-on-http-error=429,500,502,503,504 "$nvm_url" || {
+      local status=$?
+      # Only use the GitHub contents API after a network failure (Wget exit 4).
+      if [[ "$status" != 4 ]]; then
+        return "$status"
+      fi
+      "${fetch_nvm[@]}" --tries=1 --header='Accept: application/vnd.github.raw+json' \
+        "https://api.github.com/repos/nvm-sh/nvm/contents/install.sh?ref=${nvm_version}"
+    }
     printf '%s  %s\n' "$nvm_sha256" "$nvm_installer" | sha256sum --check -
     bash "$nvm_installer"
 
