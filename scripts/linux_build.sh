@@ -787,13 +787,35 @@ function run_step_cmake() {
   return 0
 }
 
+function validate_appstream() {
+  local output status
+  if output=$("$@" 2>&1); then
+    printf '%s\n' "$output"
+    return 0
+  else
+    status=$?
+  fi
+  printf '%s\n' "$output" >&2
+
+  # appstream-util omits the HTTP status when a screenshot download fails.
+  # Retry that fetch once by running the same validator on the same metadata.
+  if [[ "$output" == *"<screenshot> failed to load [https://raw.githubusercontent.com/"* ]] ||
+     [[ "$output" == *"screenshot-image-not-found"* && "$output" == *"Unexpected status code: 5"[0-9][0-9]* ]]; then
+    echo "Retrying AppStream validation after a screenshot download failure" >&2
+    sleep 5
+    "$@"
+  else
+    return "$status"
+  fi
+}
+
 function run_step_validation() {
   echo "Running step: Validation"
 
   # Run appstream validation, etc.
-  appstreamcli validate "build/dev.lizardbyte.app.Sunshine.metainfo.xml"
+  validate_appstream appstreamcli validate "build/dev.lizardbyte.app.Sunshine.metainfo.xml"
   if [[ "$distro" != "$DISTRO_UBUNTU" ]] || [[ "$version" < "$UBUNTU_APPSTREAM_GLIB_REMOVAL_VERSION" ]]; then
-    appstream-util validate "build/dev.lizardbyte.app.Sunshine.metainfo.xml"
+    validate_appstream appstream-util validate "build/dev.lizardbyte.app.Sunshine.metainfo.xml"
   fi
   desktop-file-validate "build/dev.lizardbyte.app.Sunshine.desktop"
   if [[ "$appimage_build" == 0 ]]; then
