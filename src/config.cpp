@@ -1878,10 +1878,17 @@ namespace config {
                                                                         GAMEPAD_DRIVER_ALL,
                                                                         GAMEPAD_DRIVER_VIRTUALHID,
                                                                         GAMEPAD_DRIVER_VIGEMBUS,
+#ifdef _WIN32
+                                                                        GAMEPAD_DRIVER_NONARY,
+#endif
                                                                         GAMEPAD_DRIVER_NONE,
                                                                       });
     string_restricted_f(vars, "gamepad"s, input.gamepad, get_supported_gamepad_options());
 #ifdef _WIN32
+    if (input.gamepad_driver == GAMEPAD_DRIVER_NONARY && input.gamepad != "auto"sv && input.gamepad != "xseries"sv) {
+      BOOST_LOG(warning) << "Gamepad type '"sv << input.gamepad << "' is not supported by the Nonary backend; using automatic selection"sv;
+      input.gamepad = "auto";
+    }
     if (input.gamepad_driver == GAMEPAD_DRIVER_VIGEMBUS && input.gamepad != "auto"sv && input.gamepad != "x360"sv && input.gamepad != "ds4"sv) {
       BOOST_LOG(warning) << "Gamepad type '"sv << input.gamepad << "' is not supported by ViGEmBus; using automatic selection"sv;
       input.gamepad = "auto";

@@ -72,8 +72,12 @@ const props = defineProps({
 const config = ref(props.config)
 const keybindingPairs = ref(parseKeybindings(config.value.keybindings))
 
-const vigembusGamepads = new Set(['auto', 'x360', 'ds4'])
-const vigembusOnly = computed(() => props.platform === 'windows' && config.value.gamepad_driver === 'vigembus')
+const driverProfiles = new Map([
+  ['vigembus', new Set(['auto', 'x360', 'ds4'])],
+  ['nonary', new Set(['auto', 'xseries'])],
+])
+const selectedDriverProfiles = computed(() => props.platform === 'windows' ? driverProfiles.get(config.value.gamepad_driver) : undefined)
+const profileAvailable = profile => selectedDriverProfiles.value?.has(profile) ?? true
 const gamepadDriverSelection = computed({
   get: () => props.platform === 'macos' && !config.value.gamepad_driver ? 'virtualhid' : config.value.gamepad_driver,
   set: value => { config.value.gamepad_driver = value },
@@ -104,9 +108,9 @@ watch(
 )
 
 watch(
-  () => config.value.gamepad_driver,
-  (gamepadDriver) => {
-    if (props.platform === 'windows' && gamepadDriver === 'vigembus' && !vigembusGamepads.has(config.value.gamepad)) {
+  selectedDriverProfiles,
+  () => {
+    if (!profileAvailable(config.value.gamepad)) {
       config.value.gamepad = 'auto'
     }
   },
@@ -130,6 +134,7 @@ watch(
         <option v-if="platform === 'windows'" value="" disabled>{{ $t('config.gamepad_driver_select') }}</option>
         <option v-if="platform === 'windows'" value="all">{{ $t('config.gamepad_driver_all') }}</option>
         <option value="virtualhid">{{ $t('config.gamepad_driver_virtualhid') }}</option>
+        <option v-if="platform === 'windows'" value="nonary">{{ $t('config.gamepad_driver_nonary') }}</option>
         <option v-if="platform === 'windows'" value="vigembus">{{ $t('config.gamepad_driver_vigembus') }}</option>
         <option value="none">{{ $t('config.gamepad_driver_none') }}</option>
       </select>
@@ -142,20 +147,20 @@ watch(
       <select id="gamepad" class="form-select" v-model="config.gamepad">
         <option value="auto">{{ $t('_common.auto') }}</option>
 
-        <option v-if="!vigembusOnly" value="generic">{{ $t("config.gamepad_generic") }}</option>
-        <option value="x360">{{ $t('config.gamepad_x360') }}</option>
-        <option v-if="!vigembusOnly" value="xone">{{ $t("config.gamepad_xone") }}</option>
-        <option v-if="!vigembusOnly" value="xseries">{{ $t("config.gamepad_xseries") }}</option>
-        <option value="ds4">{{ $t('config.gamepad_ds4') }}</option>
-        <option v-if="!vigembusOnly" value="ds5">{{ $t("config.gamepad_ds5") }}</option>
-        <option v-if="!vigembusOnly" value="switch">{{ $t("config.gamepad_switch") }}</option>
+        <option v-if="profileAvailable('generic')" value="generic">{{ $t("config.gamepad_generic") }}</option>
+        <option v-if="profileAvailable('x360')" value="x360">{{ $t('config.gamepad_x360') }}</option>
+        <option v-if="profileAvailable('xone')" value="xone">{{ $t("config.gamepad_xone") }}</option>
+        <option v-if="profileAvailable('xseries')" value="xseries">{{ $t("config.gamepad_xseries") }}</option>
+        <option v-if="profileAvailable('ds4')" value="ds4">{{ $t('config.gamepad_ds4') }}</option>
+        <option v-if="profileAvailable('ds5')" value="ds5">{{ $t("config.gamepad_ds5") }}</option>
+        <option v-if="profileAvailable('switch')" value="switch">{{ $t("config.gamepad_switch") }}</option>
       </select>
       <div class="form-text">{{ $t('config.gamepad_desc') }}</div>
     </div>
 
     <!-- Additional options based on gamepad type -->
     <template v-if="config.controller === 'enabled' && config.gamepad_driver !== 'none'">
-      <template v-if="config.gamepad === 'ds4' || config.gamepad === 'ds5' || config.gamepad === 'auto'">
+      <template v-if="profileAvailable('ds4') && (config.gamepad === 'ds4' || config.gamepad === 'ds5' || config.gamepad === 'auto')">
         <div class="mb-3 accordion">
           <div class="accordion-item">
             <h2 class="accordion-header">

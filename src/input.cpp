@@ -216,6 +216,7 @@ namespace input {
   std::function<void(std::function<void()>)> delayed_task_sink;  ///< Captures the actual delayed operation for deterministic tests.
   std::function<void(int, bool)> mouse_button_sink;  ///< Aggregate platform transition recorder.
   std::function<void(std::string_view)> feedback_dispatch_hook;  ///< Deterministic control-consumer boundaries.
+  std::function<void()> before_feedback_detach_hook;  ///< Deterministic asynchronous feedback producer boundary.
 #endif
 
   /**
@@ -594,15 +595,21 @@ namespace input {
    */
   void rebind_controllers(const std::shared_ptr<input_t> &input, bool attached) {
     const auto feedback = attached ? input->feedback_queue : std::make_shared<safe::mail_raw_t>()->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
-    if (!attached) {
-      while (input->feedback_queue->pop(0ms)) {}
+#ifdef SUNSHINE_TESTS
+    if (!attached && before_feedback_detach_hook) {
+      before_feedback_detach_hook();
     }
+#endif
     for (int index = 0; index < input->controllers->gamepads.size(); ++index) {
       auto &pad = input->controllers->gamepads[index];
       if (pad.id >= 0 && platf::rebind_gamepad(platf_input, {pad.id, static_cast<std::uint8_t>(index)}, feedback) != 0) {
         free_id(gamepadMask, pad.id);
         pad.id = -1;
       }
+    }
+    if (!attached) {
+      // A backend may produce feedback until its old destination has been detached.
+      while (input->feedback_queue->pop(0ms)) {}
     }
   }
 
@@ -2931,6 +2938,10 @@ namespace input {
   namespace testing {
     void set_feedback_dispatch_hook(std::function<void(std::string_view)> hook) {
       feedback_dispatch_hook = std::move(hook);
+    }
+
+    void set_before_feedback_detach_hook(std::function<void()> hook) {
+      before_feedback_detach_hook = std::move(hook);
     }
 
     void set_delayed_task_sink(std::function<void(std::function<void()>)> sink) {

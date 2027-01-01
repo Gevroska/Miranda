@@ -109,6 +109,9 @@ namespace input {
      * @param hook Boundary observer, or empty to restore production behavior.
      */
     void set_feedback_dispatch_hook(std::function<void(std::string_view)> hook);
+
+    /** @brief Set a fixture callback before controller feedback destinations are detached. */
+    void set_before_feedback_detach_hook(std::function<void()> hook);
     /**
      * @brief Capture real delayed callbacks for deterministic revocation tests.
      * @param sink Recorder receiving a runnable callback, or empty for the production scheduler.

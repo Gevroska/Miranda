@@ -125,6 +125,7 @@ namespace {
       input::testing::set_delayed_task_sink({});
       input::testing::set_mouse_button_sink({});
       input::testing::set_feedback_dispatch_hook({});
+      input::testing::set_before_feedback_detach_hook({});
       input::testing::reset_keyboard_state();
       input::terminate_gamepads();
       input::testing::set_platform_input({});
@@ -811,6 +812,27 @@ TEST_F(InputGamepadSessionTest, DequeuedFeedbackCannotCrossRevocationAndRegrant)
   EXPECT_EQ(sent, 1);
   EXPECT_FALSE(input::dispatch_controller_feedback(connection, queue, [&](auto &) {
     ++sent;
+  }));
+  input::reset(connection);
+}
+
+TEST_F(InputGamepadSessionTest, FeedbackProducedDuringDetachCannotCrossRegrant) {
+  auto mailbox = std::make_shared<safe::mail_raw_t>();
+  auto connection = input::alloc(mailbox, "feedback during detach", permissions::controller);
+  auto queue = mailbox->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
+  bool produced = false;
+  input::testing::set_before_feedback_detach_hook([&] {
+    queue->raise(platf::gamepad_feedback_msg_t::make_rumble(2, 100, 200));
+    produced = true;
+  });
+
+  input::update_permissions(connection, 0);
+  input::testing::set_before_feedback_detach_hook({});
+  input::update_permissions(connection, permissions::controller);
+
+  EXPECT_TRUE(produced);
+  EXPECT_FALSE(input::dispatch_controller_feedback(connection, queue, [](auto &) {
+    ADD_FAILURE() << "Feedback from the revoked permission reached the client";
   }));
   input::reset(connection);
 }

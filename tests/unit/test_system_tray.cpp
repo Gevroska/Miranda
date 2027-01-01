@@ -428,7 +428,7 @@ TEST_F(SystemTrayTest, PromptsForUnsetGamepadDriverEvenWhenLicensed) {
   EXPECT_STREQ(tray_data.notification_title, "Choose a Gamepad Backend");
   EXPECT_STREQ(
     tray_data.notification_text,
-    "Choose a gamepad backend in Input settings. Virtual HID Broker is a paid upgrade; ViGEmBus is limited and has reached end of life."
+    "Choose a gamepad backend in Input settings. Nonary provides Xbox Series emulation when its driver is installed."
   );
   EXPECT_STREQ(tray_data.notification_icon, tray_data.allIconPaths[4]);
   EXPECT_NE(tray_data.notification_cb, nullptr);
